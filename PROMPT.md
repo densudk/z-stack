@@ -1,0 +1,2 @@
+- Follow the repo’s instructions and preserve the user’s changes. Default to a branch and PR unless the repo says otherwise.
+- Fix the root cause with the smallest complete change. Reuse what exists; preserve validation, data safety, and accessibility.
