@@ -2,6 +2,7 @@
   "name": "z-stack",
   "version": "0.1.0",
   "private": true,
+  "type": "module",
   "keywords": [
     "pi-package"
   ],
@@ -12,6 +13,8 @@
     "prompts": [
       "./prompts"
     ],
-    "extensions": []
+    "extensions": [
+      "./extensions/bash-only"
+    ]
   }
 }
