@@ -10,7 +10,7 @@
  *   (`pi.registerMcpServer` with `deferred` exposure — callable only through the
  *   bash bridge, never declared, with no activation path because `tool_search` is
  *   withdrawn), and points the prompt at the catalog.
- * - Runs commands through the JobManager: ~1s handoff, absolute execution deadline,
+ * - Runs commands through the JobManager: ~3s handoff, absolute execution deadline,
  *   job ops, one completion notice per detached job, session-scoped cleanup.
  *
  * Kill switch: `ZSTACK_BASH=0` makes the extension do nothing (stock Pi behavior).

@@ -14,7 +14,7 @@ The z-stack package ships a Pi extension that gives the model **exactly one tool
 Schema: provide **exactly one** of `command` or `job`, plus an optional `timeout`.
 
 - `command` — a shell command.
-  - Finishes within the handoff window (~1s, `ZSTACK_HANDOFF_MS`) → inline result: stdout/stderr, exit status, truncated to the last 2000 lines or 25KB (full output stays in the job logs).
+  - Finishes within the handoff window (~3s, `ZSTACK_HANDOFF_MS`) → inline result: stdout/stderr, exit status, truncated to the last 2000 lines or 25KB (full output stays in the job logs).
   - Runs longer → returns promptly with `status: running` and an opaque job id. The same process keeps running under an **absolute** execution deadline (default 60s from start; `timeout` overrides, maximum 3600s). On deadline the process group is stopped, partial output is kept, and the outcome is reported as `timed_out`.
 - `job` — `{ id, op }` where `op` is:
   - `status` — outcome, elapsed, exit code, deadline.
@@ -56,7 +56,7 @@ Results are capped at 25KB. A catalog entry with the same name as an `mcp.json` 
 - **One-run kill switch:** `ZSTACK_BASH=0` — the extension does nothing (stock Pi behavior). Useful for scripted A/B runs.
 - **Disable for good:** Pi's settings package filter for z-stack — `"extensions": []` or `["!extensions/bash-only/*"]` — or run Pi without the package (`--no-extensions`, or uninstall).
 
-Environment knobs: `ZSTACK_BASH` (kill switch), `ZSTACK_MCP_ROOT` (catalog root), `ZSTACK_HANDOFF_MS` (inline/detach handoff window, default 1000).
+Environment knobs: `ZSTACK_BASH` (kill switch), `ZSTACK_MCP_ROOT` (catalog root), `ZSTACK_HANDOFF_MS` (inline/detach handoff window, default 3000).
 
 ## Files
 
