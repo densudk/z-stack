@@ -45,7 +45,7 @@ for path in [Path('README.md'), Path('THIRD-PARTY.md'), *Path('skills').rglob('*
 PY
 
 # Deterministic suites (SC8): run them here so SC1-SC3 regressions fail this command.
-node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts
+node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts tests/jobs/records.test.ts
 
 for host in codex claude agents; do
     target="$scratch/$host with spaces"
