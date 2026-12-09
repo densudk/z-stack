@@ -17,6 +17,7 @@ import {
 	describeEntry,
 	catalogSection,
 	mcpToolName,
+	coerceToolArgs,
 	type CatalogLoadResult,
 } from "../../extensions/bash-only/mcp.ts";
 
@@ -306,4 +307,122 @@ test("bridge result formatting: JSON, verbatim text, errors, and caps", () => {
 	const capped = formatBridgeResult({ content: [{ type: "text", text: big }] }, false, false);
 	assert.ok(capped.truncated);
 	assert.ok(Buffer.byteLength(capped.text) <= 25 * 1024 + 4);
+});
+
+test("shell operators are rejected on every bridge path, not parsed as arguments", () => {
+	const root = "/agent/mcp";
+	const shapes = [
+		"mcp/files/tools/read --path a.txt 2>&1 | head -60",
+		"mcp/files --help | head -5",
+		"mcp/search | head -2",
+		"mcp/search 2>&1",
+		"mcp/files/tools/read --path a.txt > out.txt",
+		"mcp/files/tools/read --path a.txt && echo done",
+		"mcp/search|head",
+		"mcp/files/tools/read --path=x>out",
+		"mcp/files/tools/read --path=a.txt;rm -rf /",
+		// A quoted section must not hide an operator that is itself unquoted.
+		"mcp/files/tools/read --path=x'q'>out",
+		"mcp/sear'ch'|head",
+	];
+	for (const command of shapes) {
+		const invocation = parseBridgeCommand(command, root);
+		assert.equal(invocation?.kind, "unsupported", command);
+		const message = (invocation as { message?: string }).message ?? "";
+		assert.match(message, /is not a shell/, command);
+		assert.match(message, /25KB/, command);
+	}
+});
+
+test("an unterminated quote is rejected instead of becoming part of a value", () => {
+	const root = "/agent/mcp";
+	for (const command of [
+		"mcp/files/tools/read --path 'a.txt",
+		'mcp/files/tools/read --path "a.txt',
+		"mcp/search 'files",
+	]) {
+		const invocation = parseBridgeCommand(command, root);
+		assert.equal(invocation?.kind, "unsupported", command);
+		assert.match((invocation as { message?: string }).message ?? "", /Unterminated quote/, command);
+	}
+	// The closed form still parses.
+	assert.equal(parseBridgeCommand("mcp/files/tools/read --path 'a.txt'", root)?.kind, "tool");
+});
+
+test("operators inside quoted values stay literal", () => {
+	const root = "/agent/mcp";
+	const invocation = parseBridgeCommand("mcp/files/tools/read --path 'a|b' --query 'x && y'", root);
+	assert.equal(invocation?.kind, "tool");
+	assert.deepEqual((invocation as { args?: unknown }).args, { path: "a|b", query: "x && y" });
+});
+
+test("named options are coerced against the tool schema", () => {
+	const schema = {
+		type: "object",
+		properties: {
+			query: { type: "string" },
+			numResults: { type: "number" },
+			pretty: { type: "boolean" },
+			filter: { type: "object" },
+		},
+		required: ["query"],
+		additionalProperties: false,
+	};
+
+	const coerced = coerceToolArgs({ query: "nixos", numResults: "2", pretty: "true" }, undefined, schema);
+	assert.deepEqual(coerced.args, { query: "nixos", numResults: 2, pretty: true });
+
+	assert.match(coerceToolArgs({ query: "x", numResults: "many" }, undefined, schema).error ?? "", /must be a number/);
+
+	const integerSchema = { type: "object", properties: { count: { type: "integer" } }, required: ["count"], additionalProperties: false };
+	assert.deepEqual(coerceToolArgs({ count: "3" }, undefined, integerSchema).args, { count: 3 });
+	assert.match(coerceToolArgs({ count: "1.5" }, undefined, integerSchema).error ?? "", /must be an integer/);
+
+	// additionalProperties:false closes a tool that declares no properties at all.
+	const noOptions = coerceToolArgs({ anything: "1" }, undefined, { type: "object", properties: {}, additionalProperties: false }).error ?? "";
+	assert.match(noOptions, /Unknown option "--anything"/);
+	assert.match(noOptions, /takes no options/);
+	assert.match(coerceToolArgs({ query: "x", pretty: "yes" }, undefined, schema).error ?? "", /must be true or false/);
+	assert.match(coerceToolArgs({ query: "x", filter: "{}" }, undefined, schema).error ?? "", /JSON positional/);
+
+	// Closed schemas reject unknown options and suggest the intended one.
+	const unknown = coerceToolArgs({ query: "x", numResult: "2" }, undefined, schema).error ?? "";
+	assert.match(unknown, /Unknown option "--numResult"/);
+	assert.match(unknown, /did you mean --numResults/);
+
+	// An empty numeric value is not zero: Number("") and Number(" ") are both 0.
+	assert.match(coerceToolArgs({ query: "x", numResults: "" }, undefined, schema).error ?? "", /empty value/);
+	assert.match(coerceToolArgs({ query: "x", numResults: " " }, undefined, schema).error ?? "", /empty value/);
+	// JSON positional values honor the declared type too.
+	assert.match(coerceToolArgs({}, { count: 1.5 }, integerSchema).error ?? "", /must be an integer/);
+
+	// A transposition is still a suggestion: edit distance, not substring matching.
+	assert.match(coerceToolArgs({ query: "x", fliter: "{}" }, undefined, schema).error ?? "", /did you mean --filter/);
+	// Far-off names get no suggestion, only the list of known options.
+	assert.match(coerceToolArgs({ query: "x", zzz: "1" }, undefined, schema).error ?? "", /Unknown option "--zzz"/);
+	assert.doesNotMatch(coerceToolArgs({ query: "x", zzz: "1" }, undefined, schema).error ?? "", /did you mean/);
+
+	// JSON positional values are already typed and pass through untouched.
+	const fromJson = coerceToolArgs({ query: "x" }, { numResults: 2, pretty: false }, schema);
+	assert.deepEqual(fromJson.args, { query: "x", numResults: 2, pretty: false });
+
+	// Schemas we cannot read leave values as strings, the previous behavior.
+	assert.deepEqual(coerceToolArgs({ query: "x" }, undefined, undefined).args, { query: "x" });
+});
+
+test("catalog search marks listed servers separately from connected ones", () => {
+	const root = mkdtempSync(join(tmpdir(), "zstack-mcp-live-"));
+	mkdirSync(join(root, "servers"), { recursive: true });
+	writeFileSync(join(root, "servers", "files.json"), JSON.stringify({ command: "node", args: ["server.mjs"] }));
+	writeFileSync(join(root, "servers", "gone.json"), JSON.stringify({ command: "node", args: ["gone.mjs"] }));
+	const catalog = loadCatalog(root);
+	rmSync(root, { recursive: true, force: true });
+
+	const { text } = formatCatalogSearch(catalog, [], { files: 2, gone: 0 });
+	assert.match(text, /files:.*2 tools connected/);
+	assert.match(text, /gone:.*no tools registered/);
+
+	// Without liveness the output stays as before.
+	const plain = formatCatalogSearch(catalog, []);
+	assert.doesNotMatch(plain.text, /tools connected/);
 });

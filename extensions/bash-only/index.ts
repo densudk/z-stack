@@ -260,7 +260,7 @@ export default function (pi: ExtensionAPI) {
 		sections[MCP_CATALOG_SECTION] = catalogSection(mcpRoot, catalog);
 		const serversSection = sections["mcp_servers"];
 		if (typeof serversSection === "string" && catalog.entries.length > 0)
-			sections["mcp_servers"] = `${serversSection}\nCatalog servers under ${mcpRoot} also work from bash: mcp/search, mcp/<server>/tools/<tool> --help, then invoke.`;
+			sections["mcp_servers"] = `${serversSection}\nCatalog servers under ${mcpRoot} are reachable from bash, but mcp/... invocations are parsed by the bridge, not by a shell: no pipes, redirects, or && chaining. Search with mcp/search, read a tool with --help, then invoke it.`;
 	});
 
 	pi.on("session_shutdown", async () => {

@@ -319,6 +319,11 @@ let betaTools = null;
 		check("D", "mcp/search lists the catalog server", byLabel["mcp-search-lists-server"]?.passed === true, byLabel["mcp-search"]?.text?.slice(0, 120));
 		check("D", "mcp tool --help describes the tool", byLabel["mcp-help-mentions-tool"]?.passed === true, byLabel["mcp-tool-help"]?.text?.slice(0, 120));
 		check("D", "mcp tool call returns service-backed content", byLabel["mcp-tool-call-result"]?.passed === true, byLabel["mcp-tool-call"]?.text?.slice(0, 120));
+		check("D", "typed argument reaches the server as a number", byLabel["mcp-tool-typed-arg"]?.passed === true, byLabel["mcp-tool-typed-arg"]?.text?.slice(0, 120));
+		check("D", "pipe is rejected as not-a-shell on a tool call", byLabel["mcp-shell-operator-rejected"]?.passed === true, byLabel["mcp-shell-operator"]?.text?.slice(0, 120));
+		check("D", "pipe is rejected as not-a-shell on search", byLabel["mcp-shell-operator-search-rejected"]?.passed === true, byLabel["mcp-shell-operator-search"]?.text?.slice(0, 120));
+		check("D", "pipe is rejected as not-a-shell on server help", byLabel["mcp-shell-operator-help-rejected"]?.passed === true, byLabel["mcp-shell-operator-help"]?.text?.slice(0, 120));
+		check("D", "unknown option is rejected with a suggestion", byLabel["mcp-unknown-option-suggested"]?.passed === true, byLabel["mcp-unknown-option"]?.text?.slice(0, 120));
 		// Precedence: the colliding catalog entry (sandbox C) must lose to the mcp.json server (sandbox A).
 		check("D", "colliding catalog entry loses to mcp.json", byLabel["mcp-precedence-result"]?.passed === true, byLabel["mcp-precedence"]?.text?.slice(0, 120));
 	}
