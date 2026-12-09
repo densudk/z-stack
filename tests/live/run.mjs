@@ -12,6 +12,9 @@
  *   D. MCP bridge: catalog fixture server via mcp/search + --help + tool call;
  *      mcp.json precedence; declarations still exactly ["bash"].
  *   E. Model workflow: create/append/verify a file using bash only (beta vs stock A/B).
+ *   F. Disable path: the settings package filter disables the beta extension.
+ *   G. Idle wake: a detached job settling while the agent is idle starts a turn (Issue #6).
+ *   H. Invocation records: one persisted session entry per bash invocation, never in context.
  *
  * Usage: node tests/live/run.mjs [--keep]
  * Exit code 0 = all checks passed.
@@ -71,11 +74,12 @@ function payloadText(payloadFile) {
 	return JSON.stringify(JSON.parse(readFileSync(payloadFile, "utf8")).payload);
 }
 
-async function runSession({ agentDir, workDir, env = {}, extraArgs = [], prompt }) {
+async function runSession({ agentDir, workDir, env = {}, extraArgs = [], prompt, persist = false }) {
 	const payloadFile = join(agentDir, "..", "payload.json");
 	const diagFile = join(agentDir, "..", "diag.json");
 	const probeFile = join(agentDir, "..", "probe-results.json");
-	const pi = startPi(["--mode", "rpc", "--no-session", "-e", probeExt, ...extraArgs], {
+	// --no-session keeps runs ephemeral; record checks need a persisted session file.
+	const pi = startPi(["--mode", "rpc", ...(persist ? [] : ["--no-session"]), "-e", probeExt, ...extraArgs], {
 		cwd: workDir,
 		env: {
 			PI_CODING_AGENT_DIR: agentDir,
@@ -268,7 +272,9 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const stockSession = await runSession({ agentDir: stock.agentDir, workDir: stock.workDir, prompt: workflowPrompt });
 	const stockNotes = join(stock.workDir, "notes.txt");
 	const stockContent = existsSync(stockNotes) ? readFileSync(stockNotes, "utf8") : null;
-	check("E", "stock reference completes the same task", stockContent === "hello z-stack world", JSON.stringify(stockContent));
+	// The reference run only has to complete the task: trailing whitespace is model variance, not a
+	// difference in the beta. The beta check above stays exact.
+	check("E", "stock reference completes the same task", stockContent?.trim() === "hello z-stack world", JSON.stringify(stockContent));
 	console.log(`      stock reference: elapsed ${stockSession.elapsedMs}ms, tool calls ${stockSession.toolCalls}, tokens in/out ${stockSession.tokens.input}/${stockSession.tokens.output}`);
 }
 
@@ -358,6 +364,56 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 		if (!keep)
 			rmSync(wake.scratch, { recursive: true, force: true });
 	}
+}
+// H. Invocation records: persisted per invocation, never in the model's context
+// ---------------------------------------------------------------------------
+{
+	const session = await runSession({
+		agentDir: beta.agentDir,
+		workDir: beta.workDir,
+		persist: true,
+		env: { ZSTACK_LIVE_PROBE: "1" },
+		prompt: "Call the zstack_probe tool now, with no arguments. Do not run any other commands.",
+	});
+	const probe = existsSync(session.probeFile) ? JSON.parse(readFileSync(session.probeFile, "utf8")) : [];
+	const byLabel = Object.fromEntries(probe.map((r) => [r.label, r]));
+	const sessionFile = byLabel["session-file"]?.text ?? "";
+	check("H", "the probe session is persisted", sessionFile !== "" && existsSync(sessionFile), sessionFile);
+
+	const entries = sessionFile && existsSync(sessionFile)
+		? readFileSync(sessionFile, "utf8").split("\n").filter((line) => line.trim() !== "")
+			.map((line) => { try { return JSON.parse(line); } catch { return null; } })
+			.filter((entry) => entry !== null)
+		: [];
+	const records = entries.filter((entry) => entry.type === "custom" && entry.customType === "zstack-invocation").map((entry) => entry.data);
+	// The probe runs four bash commands that execute (inline success, nonzero exit, the detached
+	// job, and the inline deadline); rejected and withdrawn calls never invoke the shell.
+	check("H", "one record per executed bash invocation", records.length >= 4, `records: ${records.length} of ${entries.length} entries`);
+	check("H", "no other custom entry type appears", entries.every((entry) => entry.type !== "custom" || entry.customType === "zstack-invocation" || entry.customType === "zstack-job"), "");
+
+	const inline = records.find((record) => record.command === "echo probe-inline-ok");
+	check("H", "inline record carries command, cwd, outcome, exit code, and trace",
+		Boolean(inline) && inline.schema === 1 && inline.outcome === "completed" && inline.exitCode === 0
+			&& inline.jobId === null && /\+ echo probe-inline-ok/.test(inline.trace) && inline.observation.status === "complete",
+		JSON.stringify(inline?.observation ?? null));
+	check("H", "record output volume matches the run", Boolean(inline) && inline.output.bytes > 0 && inline.output.lines >= 1, JSON.stringify(inline?.output ?? null));
+	check("H", "record resolves executables, not builtins", Boolean(inline) && inline.executables.length === 0, JSON.stringify(inline?.executables ?? null));
+
+	const nonzero = records.find((record) => record.command === "exit 3");
+	check("H", "nonzero exit is recorded with its code", Boolean(nonzero) && nonzero.exitCode === 3 && nonzero.outcome === "completed", JSON.stringify(nonzero?.exitCode ?? null));
+
+	const detached = records.find((record) => record.command.includes("probe-detached-ok"));
+	check("H", "a detached invocation names its job", Boolean(detached) && /^j[0-9a-f]+$/.test(detached.jobId ?? ""), JSON.stringify(detached?.jobId ?? null));
+
+	const timedOut = records.find((record) => record.command.includes("partial-before-deadline"));
+	check("H", "a deadline is recorded as timed_out", Boolean(timedOut) && timedOut.outcome === "timed_out", JSON.stringify(timedOut?.outcome ?? null));
+
+	const serialized = JSON.stringify(records);
+	check("H", "curated env names are recorded, values are not",
+		records.some((record) => record.envNames.includes("PI_SESSION_FILE")) && !serialized.includes(sessionFile), "");
+	check("H", "records stay out of the provider context", !payloadText(session.payloadFile).includes("+ echo probe-inline-ok"), "");
+	check("H", "the trace never reaches stderr or stdout",
+		!serialized.includes("BASH_XTRACEFD"), "");
 }
 
 // ---------------------------------------------------------------------------

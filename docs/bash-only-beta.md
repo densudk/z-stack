@@ -26,6 +26,51 @@ Schema: provide **exactly one** of `command` or `job`, plus an optional `timeout
 
 Shell resolution uses Pi's `getShellConfig()` (no hardcoded `/bin/bash` — NixOS has none). Child processes inherit the session's `PI_*` variables.
 
+## Invocation records
+
+Every bash invocation produces exactly one **structured invocation record**, persisted as a `zstack-invocation` session entry (`pi.appendEntry`) and rendered in the transcript. Records are extension data: they are **never sent to the model**, and a record never changes what the command returns.
+
+| Field | Meaning |
+| --- | --- |
+| `schema`, `id`, `toolCallId`, `jobId` | Record version, record id, the tool result that produced it, and the job id (null when the invocation returned inline) |
+| `command`, `cwd`, `startedAt`, `durationMs`, `wallTimeSeconds` | What ran, where, and for how long |
+| `outcome`, `exitCode`, `error`, `backgroundWriters` | `completed` / `timed_out` / `cancelled`; the shell's exit code (128 + signal for a death); a spawn diagnostic when nothing ran; `backgroundWriters` is true only when the deadline hit **after** the shell had already exited |
+| `trace`, `traceTruncated` | Post-expansion bash trace, capped at 5KB with the cap named when it bit |
+| `executables` | Resolved, canonicalized paths of the executables the trace shows. Deduplicated, in trace order. Words the shell runs itself (builtins, keywords) are never listed, and shell-level commands are not here |
+| `envNames` | Which curated session variables were present (`PI_SESSION_ID`, `PI_SESSION_FILE`, `PI_PROVIDER`, `PI_MODEL`, `PI_REASONING_LEVEL`). Only names; values are never recorded, and a recorded value that appears literally in recorded text is substituted with `[redacted:<name>]` |
+| `output` | `bytes`, `lines`, `truncated` (the model-facing 25KB/2000-line cap), and `fullOutputPath` — the job's log directory holding both streams when the cap bit |
+| `observation` | `complete`, `partial`, or `unavailable`, with the reason |
+
+Redaction runs **before** the cap, so the 5 KB bound always holds even when a marker is longer than the value it replaces; the cap drops whole lines first, so a marker is never split.
+
+**What it costs.** One extra `compgen -b -k` probe runs the first time a bash invocation is recorded in a process (about 2s worst case, cached per shell afterwards), and every invocation pays a trace tail read plus a path lookup per traced command word, bounded by the 5KB cap. `SHELLOPTS` and `BASH_XTRACEFD` are in the child's environment, so any descendant can see them; `envNames` lists the curated session variables, not these.
+
+**How the trace is taken.** The shell is spawned with `SHELLOPTS=xtrace` and `BASH_XTRACEFD=3`, and the trace descriptor is placed at stdio slot 3 — never stderr, so command output is untouched. Bash children (including `bash -c` and `./script.sh`) inherit tracing and are traced with `+`/`++` prefixes. No privileges, no ptrace, and builtins and redirections that produce no `execve` are still seen.
+
+**Observation honesty.** The record says what it observed and nothing more:
+
+- `complete` — the descriptor was established, the trace was readable, and no untraced script was detected.
+- `partial` — code bash cannot trace ran: a script under a non-bash interpreter (`./inner.py`, read from its shebang), an interpreter invoked on a script (`python3 inner.py`, `env python3 inner.py`, recognised by name), or an interpreter running inline code (`python3 -c …`). The reason names what ran.
+- `unavailable` — tracing could not be established: a non-bash shell, no descriptor, or an unreadable trace file.
+
+A command bash legitimately does not trace — a comment, or a command that turns xtrace off — is a **complete** observation with an empty trace, not a failure. Interpreter recognition is name-based (`SCRIPT_INTERPRETERS` in `records.ts`): a program outside that set, and any program that runs its own interpreters internally (a package manager, a build tool), is reported as complete. Detecting those needs process instrumentation, which is deferred.
+
+Three deliberate limits, stated rather than papered over:
+
+- Recorded text is redacted wherever a curated value appears literally — the command and the trace both. The command is otherwise verbatim, and the trace still shows what expanded, so provenance survives the substitution.
+- A signal death is recorded as the shell's `128 + signal` exit code, the same convention the job view reports.
+- `trace.log` grows for the life of the invocation, like `stdout.log` and `stderr.log`; only the record is capped.
+
+The trace is the observation, and the record never claims more than it saw.
+
+**Reading records.** They live in the session JSONL next to the messages:
+
+```sh
+jq -c 'select(.type == "custom" and .customType == "zstack-invocation") | .data' "$PI_SESSION_FILE"
+```
+
+Records are appended as invocations finish, including cancelled and timed-out ones, so an audit sees the invocation that never completed.
+
 ## MCP catalog
 
 Servers are declared under the agent-dir `mcp/` root (override with `ZSTACK_MCP_ROOT`):
@@ -68,11 +113,12 @@ Environment knobs: `ZSTACK_BASH` (kill switch), `ZSTACK_MCP_ROOT` (catalog root)
 | `extensions/bash-only/jobs.ts` | `JobManager`: spawn, handoff, deadline, job ops, logs, cancellation, shutdown |
 | `extensions/bash-only/mcp.ts` | Catalog loading/validation, bridge command parsing, tool-name mapping, result formatting |
 | `extensions/bash-only/shapes.ts` | Pure constants/types/helpers (no Pi imports) |
+| `extensions/bash-only/records.ts` | Invocation records: trace reading, executable resolution, redaction, record assembly (no Pi imports) |
 
 ## Verification
 
 - `bash tests/check.sh` — repo invariants (manifest, extension modules, skill catalog, links, installer idempotency/collision).
-- `node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts` — deterministic job-manager and catalog/bridge tests (no Pi imports).
-- `node tests/live/run.mjs` — end-to-end live checks in disposable Pi sessions (isolated agent dirs, no production state): provider sees only `bash`; inline/detached/job lifecycle; withdrawn tools and the re-exposure guard; MCP bridge (search/help/invoke) with `mcp.json` precedence; a model workflow using bash only, with a stock Pi A/B reference.
+- `node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts tests/jobs/records.test.ts` — deterministic job-manager, catalog/bridge, and invocation-record tests (no Pi imports).
+- `node tests/live/run.mjs` — end-to-end live checks in disposable Pi sessions (isolated agent dirs, no production state): provider sees only `bash`; inline/detached/job lifecycle; withdrawn tools and the re-exposure guard; MCP bridge (search/help/invoke) with `mcp.json` precedence; a model workflow using bash only, with a stock Pi A/B reference; the disable path; idle wake on job completion; and invocation records persisted in the session file while staying out of the provider context.
 
 See [examples/mcpfs/README.md](../examples/mcpfs/README.md) for a synthetic example catalog and a fixture MCP server exercised through the bridge. Test only with non-production credentials.

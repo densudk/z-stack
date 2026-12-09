@@ -15,9 +15,20 @@ assert manifest['pi'] == {'skills': ['./skills'], 'prompts': ['./prompts'], 'ext
 assert not {'dependencies', 'peerDependencies'} & manifest.keys()
 # The bash-only beta ships as a package extension; its modules must all be present.
 bash_only = Path('extensions/bash-only')
-for module in ['index.ts', 'tool.ts', 'jobs.ts', 'mcp.ts', 'shapes.ts']:
+for module in ['index.ts', 'tool.ts', 'jobs.ts', 'mcp.ts', 'shapes.ts', 'records.ts']:
     assert (bash_only / module).is_file(), module
 assert not Path('agents').exists()
+# Criterion 3: the curated variables are named in the tool guidance, so the model knows they exist.
+# `tool.ts` imports Pi types, so the guidance is checked statically rather than by unit test.
+tool = (bash_only / 'tool.ts').read_text()
+curated = (bash_only / 'records.ts').read_text().split('CURATED_ENV_NAMES: readonly string[] = [', 1)[1].split(']', 1)[0]
+names = re.findall(r'"(PI_[A-Z_]+)"', curated)
+assert len(names) >= 5, names
+for name in names:
+    assert name in tool, f'{name} is not surfaced in the tool guidance'
+# jobs.ts, shapes.ts and records.ts stay Pi-free so the tests import them under `node --test`.
+for module in ['jobs.ts', 'shapes.ts', 'records.ts']:
+    assert '@earendil-works' not in (bash_only / module).read_text(), module
 automatic = set()
 for path in Path('skills').glob('*/SKILL.md'):
     frontmatter = path.read_text().split('---\n', 2)[1]

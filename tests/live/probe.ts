@@ -13,6 +13,18 @@
 import { writeFileSync } from "node:fs";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { HANDOFF_MS_DEFAULT } from "../../extensions/bash-only/shapes.ts";
+
+/** The handoff window the extension will actually use (ZSTACK_HANDOFF_MS overrides the default). */
+function effectiveHandoffMs(): number {
+	const raw = process.env.ZSTACK_HANDOFF_MS;
+	if (!raw)
+		return HANDOFF_MS_DEFAULT;
+	const value = Number(raw);
+	if (!Number.isFinite(value) || value <= 0)
+		return HANDOFF_MS_DEFAULT;
+	return value;
+}
 
 const OUT = process.env.ZSTACK_LIVE_OUT;
 const PROBE_OUT = process.env.ZSTACK_LIVE_PROBE_OUT ?? "/tmp/zstack-probe-results.json";
@@ -78,9 +90,12 @@ export default function (pi: ExtensionAPI) {
 			await call("withdrawn-codemode", "codemode", {});
 			await call("mutual-exclusion", "bash", { command: "true", job: { id: "j000000000000", op: "status" } });
 
-			// Detached job flow: handoff, status, watch, bounded output. The command must
-			// outlive the handoff window (3s default) so it actually detaches.
-			const detached = await call("detached-start", "bash", { command: "sleep 5; echo probe-detached-ok" });
+			// Detached job flow: handoff, status, watch, bounded output. The command must outlive
+			// the handoff window the extension will actually use — the shipped default, or the
+			// operator's ZSTACK_HANDOFF_MS — so widening the window cannot silently turn this
+			// check into an inline run again.
+			const detachedCommand = `sleep ${Math.ceil(effectiveHandoffMs() / 1000) + 2}; echo probe-detached-ok`;
+			const detached = await call("detached-start", "bash", { command: detachedCommand });
 			const jobId = detached.text.match(/jobId: (j[0-9a-f]+)/)?.[1];
 			if (jobId) {
 				await call("job-status-running", "bash", { job: { id: jobId, op: "status" } });
@@ -125,6 +140,10 @@ export default function (pi: ExtensionAPI) {
 				const prec = await call("mcp-precedence", "bash", { command: `mcp/${precedenceServer}/tools/read_text_file --path stock-file.txt` });
 				results.push({ label: "mcp-precedence-result", passed: !prec.isError && /from-mcp-json/.test(prec.text), text: prec.text.slice(0, 200) });
 			}
+
+			// Invocation records are persisted as session entries; report the session file so the
+			// harness can read them back (an ephemeral session has none).
+			results.push({ label: "session-file", text: ctx.sessionManager.getSessionFile() ?? "" });
 
 			writeFileSync(PROBE_OUT, JSON.stringify(results, null, 2));
 			return {

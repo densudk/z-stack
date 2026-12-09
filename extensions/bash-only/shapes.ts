@@ -33,6 +33,9 @@ export const IDLE_GRACE_MS = 100;
 /** Cap for the in-memory combined output used only by the inline handoff path. */
 export const INLINE_COMBINED_MAX_BYTES = 1024 * 1024;
 
+/** Stdio slot that carries the bash trace descriptor (`BASH_XTRACEFD` points at it). Never stderr, so command output is unaffected. */
+export const TRACE_STDIO_SLOT = 3;
+
 export type JobOutcome = "running" | "completed" | "timed_out" | "cancelled";
 export type JobOp = "status" | "output" | "watch" | "cancel";
 export type OutputStream = "stdout" | "stderr";

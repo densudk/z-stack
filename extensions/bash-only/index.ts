@@ -12,6 +12,8 @@
  *   withdrawn), and points the prompt at the catalog.
  * - Runs commands through the JobManager: ~3s handoff, absolute execution deadline,
  *   job ops, one completion notice per detached job, session-scoped cleanup.
+ * - Records every invocation as one structured session entry (`zstack-invocation`),
+ *   persisted but never sent to the model; it renders in the transcript.
  *
  * Kill switch: `ZSTACK_BASH=0` makes the extension do nothing (stock Pi behavior).
  * Disable for good through Pi's settings package filter for z-stack
@@ -27,8 +29,10 @@ import {
 	type ExtensionAPI,
 	type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
+import { Box, Text } from "@earendil-works/pi-tui";
 
 import { JobManager, readLogTail, summarizeView, type JobView } from "./jobs.ts";
+import { compactRecordLine, detailRecordLines, type InvocationRecord } from "./records.ts";
 import { loadCatalog, describeEntry } from "./mcp.ts";
 import { createBashOnlyTool } from "./tool.ts";
 import { HANDOFF_MS_DEFAULT, NOTICE_EXCERPT_BYTES } from "./shapes.ts";
@@ -41,6 +45,12 @@ const MCP_CATALOG_SECTION = "mcp_catalog";
 
 /** Completion notice custom type; one message per detached job. */
 const JOB_NOTICE_TYPE = "zstack-job";
+
+/** Invocation record custom type; one durable entry per bash invocation, never sent to the model. */
+const RECORD_ENTRY_TYPE = "zstack-invocation";
+
+/** Trace lines shown when a record entry is expanded. */
+const RENDERED_TRACE_LINES = 20;
 
 function readHandoffMs(): number {
 	const raw = process.env.ZSTACK_HANDOFF_MS;
@@ -123,6 +133,22 @@ export default function (pi: ExtensionAPI) {
 	// Kill switch for scripted A/B runs: do nothing, stock Pi behavior.
 	if (process.env.ZSTACK_BASH === "0")
 		return;
+
+	// Records render in the transcript as durable provenance the model never sees: one compact
+	// line per invocation, the resolved executables and the trace when expanded.
+	pi.registerEntryRenderer<InvocationRecord>(RECORD_ENTRY_TYPE, (entry, { expanded }, theme) => {
+		const record = entry.data;
+		if (!record)
+			return undefined;
+		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
+		const line = compactRecordLine(record);
+		box.addChild(new Text(`${theme.fg("accent", line.marker)} ${theme.fg("muted", line.text)}`, 0, 0));
+		if (expanded) {
+			for (const line of detailRecordLines(record, RENDERED_TRACE_LINES))
+				box.addChild(new Text(theme.fg("dim", line), 0, 0));
+		}
+		return box;
+	});
 
 	const mcpRoot = process.env.ZSTACK_MCP_ROOT
 		? resolve(process.env.ZSTACK_MCP_ROOT)
@@ -213,6 +239,12 @@ export default function (pi: ExtensionAPI) {
 			env: () => sessionEnv(ctx),
 			handoffMs,
 			onNaturalTerminal: notifyCompletion,
+			// One record per invocation, persisted as a session entry and never sent to the
+			// model. A failing sink is reported once per session; the command still succeeds.
+			recordSink: (record) => pi.appendEntry(RECORD_ENTRY_TYPE, record),
+			onRecordError: (error) => {
+				ctx.ui.notify(`z-stack bash-only beta: an invocation record could not be saved (${error instanceof Error ? error.message : String(error)})`, "warning");
+			},
 		});
 
 		const problems = [...catalog.errors, ...registrationErrors];

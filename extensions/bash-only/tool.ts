@@ -137,7 +137,7 @@ class ResultPreview implements Component {
 export function createBashOnlyTool(options: BashOnlyToolOptions) {
 	const { pi, mcpRoot } = options;
 
-	async function runMode(command: string, timeout: number | undefined, signal: AbortSignal | undefined, ctx: ExtensionToolContext): Promise<ToolResult> {
+	async function runMode(command: string, timeout: number | undefined, signal: AbortSignal | undefined, ctx: ExtensionToolContext, toolCallId: string): Promise<ToolResult> {
 		let deadlineSeconds: number;
 		try {
 			deadlineSeconds = resolveDeadlineSeconds(timeout);
@@ -148,7 +148,8 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		const jobs = options.getJobs();
 		if (!jobs)
 			return invalidResult("The bash tool is not ready for this session yet; retry.");
-		const result = await jobs.run({ command, cwd: ctx.cwd, deadlineSeconds, signal });
+		// The tool call id links the invocation record to this result.
+		const result = await jobs.run({ command, cwd: ctx.cwd, deadlineSeconds, signal, toolCallId });
 		const view = result.view;
 		if (result.aborted) {
 			const capped = capOutput(result.output.text || "", view.stdoutLog, view.stderrLog);
@@ -361,10 +362,11 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		promptGuidelines: [
 			"Use bash for all shell and file work in this beta: inspect, edit, and verify files with shell commands — there are no separate read, edit, write, grep, find, or ls tools.",
 			"Use bash with a job operation when a command detaches: job status, job output (bounded incremental stdout/stderr with a byte cursor), job watch (bounded wait), job cancel. A job keeps running under an absolute deadline (default 60s from start; timeout overrides, max 3600s). Never sleep or block to wait for a job — a wait command detaches into another job; watch is the path, and while a long job runs, do other work or end your turn (a completion notice wakes you when it settles). Never read job log files (~/.pi/agent/sessions/**/zstack-jobs/*) directly — output is the path.",
+			"Reference the session environment through its variables rather than reading them: PI_SESSION_ID, PI_SESSION_FILE, PI_PROVIDER, PI_MODEL, and PI_REASONING_LEVEL are set for every command.",
 			"Use bash to reach MCP servers from the catalog under mcp/: search with `mcp/search`, read a tool with `mcp/<server>/tools/<tool> --help`, then invoke it like `mcp/<server>/tools/<tool> --name value`. No mount is required.",
 		],
 		parameters: bashOnlySchema,
-		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
+		async execute(toolCallId, params, signal, _onUpdate, ctx) {
 			const hasCommand = params.command !== undefined;
 			const hasJob = params.job !== undefined;
 			if (hasCommand === hasJob)
@@ -374,7 +376,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 			const invocation = parseBridgeCommand(params.command!, mcpRoot);
 			if (invocation)
 				return bridge(invocation, signal, ctx);
-			return runMode(params.command!, params.timeout, signal, ctx);
+			return runMode(params.command!, params.timeout, signal, ctx, toolCallId);
 		},
 		reachesTools(input: Record<string, unknown>) {
 			// Bridge invocations may name MCP servers: wait for those servers to connect
