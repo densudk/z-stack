@@ -11,9 +11,12 @@ import json, re
 from pathlib import Path
 
 manifest = json.loads(Path('package.json').read_text())
-assert manifest['pi'] == {'skills': ['./skills'], 'prompts': ['./prompts'], 'extensions': []}
+assert manifest['pi'] == {'skills': ['./skills'], 'prompts': ['./prompts'], 'extensions': ['./extensions/bash-only']}
 assert not {'dependencies', 'peerDependencies'} & manifest.keys()
-assert not Path('extensions').exists()
+# The bash-only beta ships as a package extension; its modules must all be present.
+bash_only = Path('extensions/bash-only')
+for module in ['index.ts', 'tool.ts', 'jobs.ts', 'mcp.ts', 'shapes.ts']:
+    assert (bash_only / module).is_file(), module
 assert not Path('agents').exists()
 automatic = set()
 for path in Path('skills').glob('*/SKILL.md'):
