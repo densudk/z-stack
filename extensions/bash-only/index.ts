@@ -138,7 +138,10 @@ export default function (pi: ExtensionAPI) {
 		if (excerpt.text)
 			lines.push("", excerpt.text);
 		// One notice per job, shown once in the session; delivered at the next safe
-		// request boundary and stored without starting a turn when idle.
+		// request boundary. triggerTurn: true wakes an idle agent (the usual case: the
+		// model handed off a long command and ended its turn) so it can act on the
+		// result without polling; a job settling mid-stream is steered as before,
+		// because triggerTurn only applies while idle, so delivery stays exactly once.
 		// pi.sendMessage() is fire-and-forget (it returns void; the runtime reports
 		// delivery failures itself), so there is nothing to .catch() on its result.
 		// A synchronous throw (e.g. during teardown) must not corrupt job state; the
@@ -154,7 +157,7 @@ export default function (pi: ExtensionAPI) {
 						exitCode: view.exitCode, timedOut: view.timedOut, elapsedMs: view.elapsedMs,
 					},
 				},
-				{ deliverAs: "steer", triggerTurn: false },
+				{ deliverAs: "steer", triggerTurn: true },
 			);
 		}
 		catch {

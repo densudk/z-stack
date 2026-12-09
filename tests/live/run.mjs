@@ -138,6 +138,11 @@ let betaTools = null;
 	const text = payloadText(session.payloadFile);
 	check("B", "system prompt has mcp_catalog section", text.includes("mcp_catalog"), "");
 	check("B", "system prompt has bash-only rule", text.includes("bash-only beta"), "");
+	// Issue #7: the steering directives must be in the tool description and the
+	// prompt guidelines, so the model is told never to sleep to wait for a job and
+	// never to read job log files directly. Text assertions guard against silent regressions.
+	check("B", "tool description forbids sleep-waits and direct log reads", text.includes("Never sleep or block to wait for a detached job") && text.includes("Job log files are never read directly"), "");
+	check("B", "prompt guidelines state the waiting rules", text.includes("Never sleep or block to wait for a job") && text.includes("Never read job log files (~/.pi/agent/sessions/**/zstack-jobs/*) directly"), "");
 	const diag = JSON.parse(readFileSync(session.diagFile, "utf8"));
 	const bash = diag.allTools.find((t) => t.name === "bash");
 	check("B", "bash is the beta override (not builtin)", bash?.source?.includes("extensions/bash-only"), bash?.source);
@@ -287,6 +292,71 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	finally {
 		if (!keep)
 			rmSync(disabled.scratch, { recursive: true, force: true });
+	}
+}
+
+// ---------------------------------------------------------------------------
+// G. Idle wake: a detached job settling while the agent is idle starts a turn (Issue #6)
+// ---------------------------------------------------------------------------
+{
+	const wake = makeAgentDir("wake", { installPackage: true });
+	const payloadFile = join(wake.scratch, "payload.json");
+	const probeFile = join(wake.scratch, "probe-results.json");
+	const pi = startPi(["--mode", "rpc", "--no-session", "-e", probeExt], {
+		cwd: wake.workDir,
+		env: {
+			PI_CODING_AGENT_DIR: wake.agentDir,
+			ZSTACK_LIVE_OUT: payloadFile,
+			ZSTACK_LIVE_PROBE: "1",
+			ZSTACK_LIVE_WAKE: "1",
+			ZSTACK_LIVE_PROBE_OUT: probeFile,
+		},
+	});
+	try {
+		await pi.prompt("Call the zstack_probe tool now, with no arguments. Do not run any other commands and do not call any job operations (no watch, status, or output). Reply with exactly: probe done.");
+		await pi.settled();
+		// The first turn has ended. The probe's last call started a detached job
+		// (sleep 25) that settles only after this point, so its notice must arrive
+		// while the agent is idle and start a new turn. Match the wake job's id
+		// specifically: the probe's earlier sleep-5 job also produces a notice.
+		const firstSettledIndex = pi.records.findIndex((record) => record.type === "agent_settled");
+		const probe = existsSync(probeFile) ? JSON.parse(readFileSync(probeFile, "utf8")) : [];
+		const wakeStart = probe.find((record) => record.label === "wake-detached-start");
+		const wakeJobId = wakeStart?.text?.match(/jobId: (j[0-9a-f]+)/)?.[1];
+		check("G", "probe started a detached wake job", Boolean(wakeJobId), wakeStart?.text?.slice(0, 80) ?? "probe results missing");
+		if (wakeJobId) {
+			let notice;
+			try {
+				notice = await pi.waitFor((record) => record.type === "message_end" && record.message?.customType === "zstack-job" && record.message?.details?.jobId === wakeJobId, 60_000);
+			}
+			catch {
+				notice = undefined;
+			}
+			check("G", "idle wake: completion notice delivered", Boolean(notice), `jobId: ${wakeJobId}`);
+			if (notice) {
+				const noticeIndex = pi.records.indexOf(notice);
+				// The notice must arrive after the first turn ended (idle); a notice
+				// steered mid-turn would precede it and would not exercise triggerTurn.
+				check("G", "idle wake: notice arrived after the turn ended", noticeIndex > firstSettledIndex && firstSettledIndex >= 0, `noticeIndex ${noticeIndex}, firstSettled ${firstSettledIndex}`);
+				let woke = false;
+				const deadline = Date.now() + 60_000;
+				while (Date.now() < deadline && !woke) {
+					woke = pi.records.slice(noticeIndex + 1).some((record) => record.type === "agent_settled");
+					if (!woke)
+						await new Promise((resolve) => setTimeout(resolve, 100));
+				}
+				check("G", "idle wake: notice started a turn", woke, "no agent_settled after the notice");
+				const notices = pi.records.filter((record) => record.type === "message_end" && record.message?.customType === "zstack-job" && record.message?.details?.jobId === wakeJobId);
+				check("G", "idle wake: exactly one notice for the job", notices.length === 1, `notices: ${notices.length}`);
+				const payload = existsSync(payloadFile) ? readFileSync(payloadFile, "utf8") : "";
+				check("G", "idle wake: model saw the notice in the next request", payload.includes(String(wakeJobId)), "");
+			}
+		}
+	}
+	finally {
+		await pi.stop().catch(() => { });
+		if (!keep)
+			rmSync(wake.scratch, { recursive: true, force: true });
 	}
 }
 

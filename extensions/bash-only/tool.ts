@@ -6,7 +6,8 @@
 import { Type } from "typebox";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionToolContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { truncateToVisualLines } from "@earendil-works/pi-coding-agent";
+import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 
 import { JobManager, readLogTail, summarizeView } from "./jobs.ts";
 import {
@@ -92,6 +93,45 @@ function capOutput(text: string, stdoutLog?: string, stderrLog?: string): { text
 
 function appendStatus(text: string, status: string): string {
 	return text ? `${text}\n\n${status}` : status;
+}
+
+/** Collapsed result bound: visual lines kept from the end, mirroring the built-in bash preview. */
+export const RESULT_PREVIEW_LINES = 5;
+
+/**
+ * Collapsed tool-result body: a bounded tail of visual lines (wrapping-aware, like the
+ * built-in bash renderer) plus a hint naming the configured expand key. Lines are cached
+ * per width; the TUI rerenders every frame.
+ */
+class ResultPreview implements Component {
+	#header: string;
+	#body: string;
+	#formatHint: (hidden: number) => string;
+	#cachedWidth: number | undefined;
+	#cachedLines: readonly string[] | undefined;
+
+	constructor(header: string, body: string, formatHint: (hidden: number) => string) {
+		this.#header = header;
+		this.#body = body;
+		this.#formatHint = formatHint;
+	}
+
+	render(width: number): readonly string[] {
+		if (this.#cachedLines !== undefined && this.#cachedWidth === width)
+			return this.#cachedLines;
+		const preview = truncateToVisualLines(this.#body, RESULT_PREVIEW_LINES, width, 0, "end");
+		const lines = preview.skippedCount > 0
+			? [truncateToWidth(this.#formatHint(preview.skippedCount), width, "..."), ...preview.visualLines]
+			: preview.visualLines;
+		this.#cachedWidth = width;
+		this.#cachedLines = [truncateToWidth(this.#header, width, "..."), ...lines];
+		return this.#cachedLines;
+	}
+
+	invalidate(): void {
+		this.#cachedWidth = undefined;
+		this.#cachedLines = undefined;
+	}
 }
 
 export function createBashOnlyTool(options: BashOnlyToolOptions) {
@@ -216,7 +256,10 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 					return textResult(
 						`Job ${view.jobId} is still running after ${formatDuration(maxWaitMs)} of watching.\n` +
 						`deadline: ${formatDuration(Math.max(0, view.deadlineAt - Date.now()))} remaining from start.\n` +
-						"Watch again with job watch, or check job status/output later.",
+						"Do not sleep to wait — a wait command itself detaches into another job. " +
+						"Watch again with job watch, or do other work and end your turn: " +
+						"a completion notice wakes you when the job settles. " +
+						"Read output with job output; never read job log files directly.",
 						{ kind: "job", op: "watch", jobId: view.jobId, outcome: "running", elapsedMs: view.elapsedMs },
 					);
 				const excerpt = readLogTail(view.stdoutLog, NOTICE_EXCERPT_BYTES, 100);
@@ -313,11 +356,11 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 	return {
 		name: "bash",
 		label: "bash (z-stack beta)",
-		description: `Execute a shell command in the current working directory — the only tool in the z-stack bash-only beta. Commands finishing within about three seconds return stdout/stderr and exit status (output truncated to the last ${OUTPUT_MAX_LINES} lines or ${OUTPUT_MAX_BYTES / 1024}KB; full output stays in the job logs). Longer commands return promptly with status "running" and an opaque job id while the same process keeps running under an absolute execution deadline (default ${DEFAULT_DEADLINE_SECONDS}s from start; timeout in seconds overrides, maximum ${MAX_DEADLINE_SECONDS}s). On deadline the process group is stopped, partial output is kept, and the outcome is reported as timed_out. Use the same tool with job {id, op} where op is status, output (bounded incremental stdout/stderr via a byte cursor), watch (bounded wait, default 30s, maximum 120s), or cancel. Invocations under the MCP catalog root (mcp/search, mcp/<server>/tools/<tool> --help, mcp/<server>/tools/<tool> --name value) bridge to native MCP tools without exposing their schemas. Provide exactly one of command or job.`,
+		description: `Execute a shell command in the current working directory — the only tool in the z-stack bash-only beta. Commands finishing within about three seconds return stdout/stderr and exit status (output truncated to the last ${OUTPUT_MAX_LINES} lines or ${OUTPUT_MAX_BYTES / 1024}KB; full output stays in the job logs). Longer commands return promptly with status "running" and an opaque job id while the same process keeps running under an absolute execution deadline (default ${DEFAULT_DEADLINE_SECONDS}s from start; timeout in seconds overrides, maximum ${MAX_DEADLINE_SECONDS}s). On deadline the process group is stopped, partial output is kept, and the outcome is reported as timed_out. Use the same tool with job {id, op} where op is status, output (bounded incremental stdout/stderr via a byte cursor), watch (bounded wait, default 30s, maximum 120s), or cancel. Never sleep or block to wait for a detached job — any command over the handoff window detaches into another job; watch is the bounded wait, and between watches do other work or end the turn (a completion notice wakes you when the job settles). Job log files are never read directly — output is the bounded incremental path. Invocations under the MCP catalog root (mcp/search, mcp/<server>/tools/<tool> --help, mcp/<server>/tools/<tool> --name value) bridge to native MCP tools without exposing their schemas. Provide exactly one of command or job.`,
 		promptSnippet: "Execute shell commands; commands over ~3s return a job id to watch, check, or cancel",
 		promptGuidelines: [
 			"Use bash for all shell and file work in this beta: inspect, edit, and verify files with shell commands — there are no separate read, edit, write, grep, find, or ls tools.",
-			"Use bash with a job operation when a command detaches: job status, job output (bounded incremental stdout/stderr with a byte cursor), job watch (bounded wait), job cancel. A job keeps running under an absolute deadline (default 60s from start; timeout overrides, max 3600s).",
+			"Use bash with a job operation when a command detaches: job status, job output (bounded incremental stdout/stderr with a byte cursor), job watch (bounded wait), job cancel. A job keeps running under an absolute deadline (default 60s from start; timeout overrides, max 3600s). Never sleep or block to wait for a job — a wait command detaches into another job; watch is the path, and while a long job runs, do other work or end your turn (a completion notice wakes you when it settles). Never read job log files (~/.pi/agent/sessions/**/zstack-jobs/*) directly — output is the path.",
 			"Use bash to reach MCP servers from the catalog under mcp/: search with `mcp/search`, read a tool with `mcp/<server>/tools/<tool> --help`, then invoke it like `mcp/<server>/tools/<tool> --name value`. No mount is required.",
 		],
 		parameters: bashOnlySchema,
@@ -357,22 +400,38 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 				return new Text(title + theme.fg("muted", `job ${args.job.op ?? "?"} ${args.job.id ?? ""}`), 0, 0);
 			return new Text(title, 0, 0);
 		},
-		renderResult(result: { details?: BashOnlyDetails; content?: Array<{ type: string; text?: string }> }, _renderOptions: { expanded?: boolean }, theme: { fg: (color: string, text: string) => string }) {
+		renderResult(result: { details?: BashOnlyDetails; content?: Array<{ type: string; text?: string }> }, renderOptions: { expanded?: boolean }, theme: { fg: (color: string, text: string) => string }, renderContext?: { keyHint?: (keybinding: string, description: string) => string; durationMs?: number }) {
 			const details = result.details;
-			if (!details || details.kind === "invalid") {
-				const text = result.content?.find((block) => block.type === "text")?.text ?? "";
+			const text = (result.content ?? []).filter((block) => block.type === "text").map((block) => block.text ?? "").join("\n");
+			if (!details || details.kind === "invalid")
 				return new Text(theme.fg("error", text), 0, 0);
-			}
+			// Status line: what happened, colored as before; timing appended when known.
+			let status: string;
 			if (details.kind === "run") {
 				if (details.mode === "detached")
-					return new Text(theme.fg("warning", `running as job ${details.jobId}`), 0, 0);
-				const status = details.timedOut ? "timed out" : details.cancelled ? "cancelled" : details.exitCode === 0 ? "done" : `exit ${details.exitCode}`;
-				const color = details.exitCode === 0 && !details.timedOut && !details.cancelled ? "success" : "error";
-				return new Text(theme.fg(color, `bash: ${status}`), 0, 0);
+					status = theme.fg("warning", `running as job ${details.jobId}`);
+				else {
+					const state = details.timedOut ? "timed out" : details.cancelled ? "cancelled" : details.exitCode === 0 ? "done" : `exit ${details.exitCode}`;
+					const color = details.exitCode === 0 && !details.timedOut && !details.cancelled ? "success" : "error";
+					status = theme.fg(color, `bash: ${state}`);
+				}
 			}
-			if (details.kind === "job")
-				return new Text(theme.fg("muted", `job ${details.jobId}: ${details.op} → ${details.outcome ?? "?"}${details.exitCode !== undefined ? ` (exit ${details.exitCode})` : ""}`), 0, 0);
-			return new Text(theme.fg("muted", `mcp ${details.server}${details.tool ? `/${details.tool}` : ""}`), 0, 0);
+			else if (details.kind === "job")
+				status = theme.fg("muted", `job ${details.jobId}: ${details.op} → ${details.outcome ?? "?"}${details.exitCode !== undefined ? ` (exit ${details.exitCode})` : ""}`);
+			else
+				status = theme.fg("muted", `mcp ${details.server}${details.tool ? `/${details.tool}` : ""}`);
+			if (renderContext?.durationMs !== undefined)
+				status += theme.fg("muted", ` (${formatDuration(renderContext.durationMs)})`);
+			if (!text.trim())
+				return new Text(status, 0, 0);
+			// Trim like the built-in renderer: a trailing newline would otherwise add an
+			// empty visual line to the collapsed tail and skew the skipped count.
+			const body = text.trim().split("\n").map((line) => theme.fg("toolOutput", line)).join("\n");
+			if (renderOptions?.expanded)
+				return new Text(`${status}\n${body}`, 0, 0);
+			// Collapsed: bounded tail plus the configured expand key (app.tools.expand).
+			const keyHint = renderContext?.keyHint ?? ((_keybinding, description) => description);
+			return new ResultPreview(status, body, (hidden) => `... (${hidden} earlier lines, ${keyHint("app.tools.expand", "to expand")})`);
 		},
 	};
 }
