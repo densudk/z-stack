@@ -115,6 +115,27 @@ export default function (pi: ExtensionAPI) {
 	// what is advertised or reachable (they apply after /reload).
 	let sessionCatalog: ReturnType<typeof loadCatalog> | undefined;
 
+	// Servers this session knows: the catalog snapshot plus every server with registered
+	// tools. Tool names are mcp__<server>__<tool> — the same mapping tool.ts builds server
+	// prefixes from (mcpServerToolPrefix) — so the server part is recovered from each
+	// registered tool name. Servers can be reachable without a catalog entry: an mcp.json
+	// server wins over a same-named catalog entry and is known only through its tools.
+	// Before session_start the set is empty; mcp/search still works.
+	function knownServers(): ReadonlySet<string> {
+		const servers = new Set<string>();
+		for (const entry of sessionCatalog?.entries ?? [])
+			servers.add(entry.name);
+		for (const tool of pi.getAllTools()) {
+			if (!tool.name.startsWith("mcp__"))
+				continue;
+			const body = tool.name.slice("mcp__".length);
+			const separator = body.indexOf("__");
+			if (separator > 0)
+				servers.add(body.slice(0, separator));
+		}
+		return servers;
+	}
+
 	function notifyCompletion(view: JobView): void {
 		const excerpt = readLogTail(view.stdoutLog, NOTICE_EXCERPT_BYTES, 50);
 		const lines = [summarizeView(view), `stdout: ${view.stdoutLog}`, `stderr: ${view.stderrLog}`];
@@ -156,7 +177,7 @@ export default function (pi: ExtensionAPI) {
 			ctx.ui.notify(handoff.problem, "warning");
 		}
 		// 1. The bash override replaces the built-in bash.
-		pi.registerTool(createBashOnlyTool({ pi, mcpRoot, getJobs: () => jobs, getCatalog: () => sessionCatalog }));
+		pi.registerTool(createBashOnlyTool({ pi, mcpRoot, getJobs: () => jobs, getCatalog: () => sessionCatalog, getKnownServers: () => knownServers() }));
 		// 2. Withdraw everything else: tools cannot be unregistered, so re-register
 		//    each other tool with hidden exposure (the documented withdraw path).
 		const present = new Set(pi.getAllTools().map((tool) => tool.name));

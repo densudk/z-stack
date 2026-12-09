@@ -55,6 +55,10 @@ export interface BashOnlyToolOptions {
 	 * The bridge describes and lists only this snapshot, so catalog-file changes made
 	 * mid-session do not drift what the bridge advertises or reaches. */
 	getCatalog: () => ReturnType<typeof loadCatalog> | undefined;
+	/** Servers the session knows: the catalog snapshot plus servers with registered tools.
+	 * The bridge treats mcp/ paths as catalog-shaped only for these (plus "search" and the
+	 * /tools shape); anything else runs in bash. */
+	getKnownServers: () => ReadonlySet<string>;
 }
 
 const bashOnlySchema = Type.Object({
@@ -382,7 +386,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 				return jobOp(params.job!, signal);
 			if (!params.command!.trim())
 				return invalidResult("Command is empty; provide a shell command to run.");
-			const invocation = parseBridgeCommand(params.command!, mcpRoot);
+			const invocation = parseBridgeCommand(params.command!, mcpRoot, options.getKnownServers());
 			if (invocation)
 				return bridge(invocation, signal, ctx);
 			return runMode(params.command!, params.timeout, signal, ctx);
@@ -391,7 +395,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 			// Bridge invocations may name MCP servers: wait for those servers to connect
 			// before the call runs (the built-in MCP extension honors reachesTools).
 			const command = typeof input.command === "string" ? input.command : "";
-			const invocation = parseBridgeCommand(command, mcpRoot);
+			const invocation = parseBridgeCommand(command, mcpRoot, options.getKnownServers());
 			if (invocation?.kind === "tool")
 				return [mcpToolName(invocation.server, invocation.tool), invocation.server];
 			if (invocation?.kind === "server-help")

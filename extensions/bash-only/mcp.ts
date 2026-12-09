@@ -160,8 +160,14 @@ export type BridgeInvocation =
  * `mcp/search [terms]`, `mcp/<server> --help`, and
  * `mcp/<server>/tools/<tool> [--help] [--pretty] [--name value | --name=value | JSON object]`.
  * Stdin piping is not supported in the beta. Returns undefined for ordinary commands.
+ *
+ * `knownServers` (the session catalog snapshot plus servers with registered tools)
+ * decides catalog-shaped versus shell: a path is catalog-shaped iff its first token is
+ * "search", is in `knownServers`, or its second token is exactly "tools" (so a typo such
+ * as mcp/githb/tools/x still gets a clear not-registered error). Anything else returns
+ * undefined and runs in bash. Pure, no Pi imports.
  */
-export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvocation | undefined {
+export function parseBridgeCommand(command: string, mcpRoot: string, knownServers?: ReadonlySet<string>): BridgeInvocation | undefined {
 	const trimmed = command.trim();
 	if (!trimmed)
 		return undefined;
@@ -186,12 +192,12 @@ export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvo
 
 	if (rest.length === 0)
 		return { kind: "search", terms: [] };
-	// A path whose first token is neither a catalog operation ("search") nor a server
-	// name is not a catalog invocation, so it falls through to bash: `mcp/server.py`,
-	// `./mcp/run.sh`, `mcp/server.py --flag` and `<mcpRoot>/run.sh` all run as shell
-	// commands instead of erroring as catalog calls. Paths that do name a server stay
-	// catalog-shaped (including malformed ones, which keep erroring).
-	if (rest[0] !== "search" && !SERVER_NAME_PATTERN.test(rest[0]))
+	// Catalog-shaped versus shell is decided by what the session knows, not by the first
+	// token's shape: a path is catalog-shaped iff its first token is "search", names a
+	// known server, or its second token is exactly "tools". Everything else runs in bash —
+	// mcp/build, mcp/build --help, mcp/build.sh, ./mcp/run.sh, and <mcpRoot>/run.sh —
+	// even when the first token would look like a server name.
+	if (rest[0] !== "search" && !knownServers?.has(rest[0]) && rest[1] !== "tools")
 		return undefined;
 	if (rest[0] === "search")
 		return { kind: "search", terms: rest.slice(1) };

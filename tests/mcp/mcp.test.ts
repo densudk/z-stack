@@ -86,6 +86,8 @@ test("missing catalog root is not an error", () => {
 
 test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	const root = "/agent/mcp";
+	// Catalog invocations need the server known to the session (finding 3); search does not.
+	const known = new Set(["files"]);
 	assert.equal(parseBridgeCommand("grep -r foo .", root), undefined);
 	assert.equal(parseBridgeCommand("cd mcp && ls", root), undefined);
 	assert.equal(parseBridgeCommand("echo mcp/files", root), undefined);
@@ -96,25 +98,25 @@ test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	assert.deepEqual(parseBridgeCommand("./mcp/search", root), { kind: "search", terms: [] });
 	assert.deepEqual(parseBridgeCommand("mcp", root), { kind: "search", terms: [] });
 
-	const abs = parseBridgeCommand(`${root}/files/tools/read --path a.txt`, root);
+	const abs = parseBridgeCommand(`${root}/files/tools/read --path a.txt`, root, known);
 	assert.deepEqual(abs, { kind: "tool", server: "files", tool: "read", args: { path: "a.txt" }, help: false, pretty: false });
 
-	const tool = parseBridgeCommand("mcp/files/tools/read --path=a.txt --pretty", root);
+	const tool = parseBridgeCommand("mcp/files/tools/read --path=a.txt --pretty", root, known);
 	assert.deepEqual(tool, { kind: "tool", server: "files", tool: "read", args: { path: "a.txt" }, help: false, pretty: true });
 
-	const json = parseBridgeCommand(`mcp/files/tools/write '{"path": "a.txt", "content": "hi"}'`, root);
+	const json = parseBridgeCommand(`mcp/files/tools/write '{"path": "a.txt", "content": "hi"}'`, root, known);
 	assert.equal(json?.kind, "tool");
 	assert.deepEqual((json as { json?: unknown }).json, { path: "a.txt", content: "hi" });
 
-	const mixed = parseBridgeCommand(`mcp/files/tools/write '{"path":"a.txt"}' --content=hi`, root);
+	const mixed = parseBridgeCommand(`mcp/files/tools/write '{"path":"a.txt"}' --content=hi`, root, known);
 	assert.equal(mixed?.kind, "tool");
 	assert.deepEqual((mixed as { json?: unknown }).json, { path: "a.txt" });
 	assert.deepEqual((mixed as { args?: unknown }).args, { content: "hi" });
 
-	const help = parseBridgeCommand("mcp/files/tools/read --help", root);
+	const help = parseBridgeCommand("mcp/files/tools/read --help", root, known);
 	assert.equal((help as { help?: boolean }).help, true);
 
-	const serverHelp = parseBridgeCommand("mcp/files --help", root);
+	const serverHelp = parseBridgeCommand("mcp/files --help", root, known);
 	assert.deepEqual(serverHelp, { kind: "server-help", server: "files" });
 });
 
@@ -126,15 +128,17 @@ test("mcp paths that are not catalog calls run as shell commands", () => {
 	assert.equal(parseBridgeCommand("./mcp/run.sh", root), undefined);
 	assert.equal(parseBridgeCommand(`${root}/run.sh`, root), undefined);
 	assert.equal(parseBridgeCommand("mcp/notes.txt", root), undefined);
-	// Any path whose first token is neither "search" nor a server name is not a catalog
-	// invocation, so multi-token paths fall through too.
 	assert.equal(parseBridgeCommand("mcp/server.py --flag", root), undefined);
 	assert.equal(parseBridgeCommand("mcp/foo.bar baz", root), undefined);
-	// Real catalog shapes keep working.
-	assert.deepEqual(parseBridgeCommand("mcp/files --help", root), { kind: "server-help", server: "files" });
+	// Single-token paths for servers the session does not know fall through too
+	// (finding 3): the decision is session knowledge, not the name's shape.
+	assert.equal(parseBridgeCommand("mcp/files", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/files --help", root), undefined);
+	// Real catalog shapes keep working for known servers.
+	assert.deepEqual(parseBridgeCommand("mcp/files --help", root, new Set(["files"])), { kind: "server-help", server: "files" });
 	assert.deepEqual(parseBridgeCommand("mcp/search", root), { kind: "search", terms: [] });
-	// Malformed calls that do name a server still error clearly.
-	assert.equal(parseBridgeCommand("mcp/files/resources/readme", root)?.kind, "unsupported");
+	// Malformed calls that do name a known server still error clearly.
+	assert.equal(parseBridgeCommand("mcp/files/resources/readme", root, new Set(["files"]))?.kind, "unsupported");
 });
 
 test("catalog-shaped versus shell is decided by session knowledge, not name shape", () => {
@@ -225,19 +229,20 @@ test("search output says when it was truncated", () => {
 
 test("bridge rejects unsupported shapes with clear messages", () => {
 	const root = "/agent/mcp";
-	const resources = parseBridgeCommand("mcp/files/resources/readme", root);
+	const known = new Set(["files"]);
+	const resources = parseBridgeCommand("mcp/files/resources/readme", root, known);
 	assert.equal(resources?.kind, "unsupported");
 	assert.match((resources as { message?: string }).message ?? "", /resource reads are not bridged/);
 
-	const positional = parseBridgeCommand("mcp/files/tools/read plain-text", root);
+	const positional = parseBridgeCommand("mcp/files/tools/read plain-text", root, known);
 	assert.equal(positional?.kind, "unsupported");
 	assert.match((positional as { message?: string }).message ?? "", /not valid JSON/);
 
-	const missingValue = parseBridgeCommand("mcp/files/tools/read --path", root);
+	const missingValue = parseBridgeCommand("mcp/files/tools/read --path", root, known);
 	assert.equal(missingValue?.kind, "unsupported");
 	assert.match((missingValue as { message?: string }).message ?? "", /missing its value/);
 
-	const twoJson = parseBridgeCommand('mcp/files/tools/x {"a":1} {"b":2}', root);
+	const twoJson = parseBridgeCommand('mcp/files/tools/x {"a":1} {"b":2}', root, known);
 	assert.equal(twoJson?.kind, "unsupported");
 });
 
