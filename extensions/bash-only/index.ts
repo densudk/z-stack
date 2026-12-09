@@ -114,7 +114,8 @@ function catalogSection(mcpRoot: string, catalog: ReturnType<typeof loadCatalog>
 		`- mcp/<server>/tools/<tool> --help — show a tool; mcp/<server> --help lists a server's tools`,
 		`- mcp/<server>/tools/<tool> --name value — invoke a tool (or --name=value, or one single-quoted JSON object; add --pretty for JSON output)`,
 		``,
-		`Results are bounded to 25KB. A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
+		`These are not shell commands: the bridge parses them itself, so pipes, redirects, and && chaining are unavailable — one invocation per call. Output is already bounded to 25KB, so there is nothing to pipe into head.`,
+		`A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
 	];
 	if (catalog.entries.length > 0) {
 		lines.push(``, `Catalog:`);
@@ -284,7 +285,7 @@ export default function (pi: ExtensionAPI) {
 		sections[MCP_CATALOG_SECTION] = catalogSection(mcpRoot, catalogNow);
 		const serversSection = sections["mcp_servers"];
 		if (typeof serversSection === "string" && catalogNow.entries.length > 0)
-			sections["mcp_servers"] = `${serversSection}\nCatalog servers under ${mcpRoot} also work from bash: mcp/search, mcp/<server>/tools/<tool> --help, then invoke.`;
+			sections["mcp_servers"] = `${serversSection}\nCatalog servers under ${mcpRoot} are reachable from bash, but mcp/... invocations are parsed by the bridge, not by a shell: no pipes, redirects, or && chaining. Search with mcp/search, read a tool with --help, then invoke it.`;
 	});
 
 	pi.on("session_shutdown", async () => {

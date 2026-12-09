@@ -7,10 +7,12 @@ Files MCP implementation. See [docs/bash-only-beta.md](../../docs/bash-only-beta
 ## Fixture server
 
 `fixture/mcp-server.mjs` is a minimal MCP stdio server (newline-delimited JSON-RPC 2.0) that
-exposes two file tools confined to a sandbox directory:
+exposes two file tools confined to a sandbox directory, plus one typed-argument tool:
 
 - `read_text_file` — `{ path }` (relative to the sandbox root)
 - `write_text_file` — `{ path, content }`
+- `repeat_text` — `{ text, times }`, where `times` must be a number; the server rejects anything
+  else, so a live call proves named options are coerced against the schema
 
 ```sh
 node examples/mcpfs/fixture/mcp-server.mjs /tmp/mcpfs-sandbox

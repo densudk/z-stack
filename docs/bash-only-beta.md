@@ -88,6 +88,10 @@ The extension loads the catalog at session start and calls `pi.registerMcpServer
 - `mcp/<server>/tools/<tool> --help` — show a tool's description and input schema.
 - `mcp/<server>/tools/<tool> --name value` — invoke a tool (also `--name=value`, or one single-quoted JSON object; add `--pretty` for JSON output).
 
+**These are not shell commands.** The bridge parses the invocation itself instead of running it, so pipes, redirects, and `&&` chaining are unavailable — one invocation per call. A quoted value may contain `|` or `&` literally (`--query 'a | b'`); an unquoted one is rejected with an explicit "not a shell" message rather than parsed as an argument. Output is already capped at 25KB, so there is nothing to pipe into `head`.
+
+Named options arrive as strings and are coerced against the tool's input schema before the call: `--numResults 2` reaches a `type: "number"` field as the number `2`, `--pretty true` as a boolean. Options outside a closed schema are rejected with the known names and a "did you mean" hint; object or array values must go through the JSON positional object.
+
 Results are capped at 25KB. A catalog entry with the same name as an `mcp.json` server **loses to the file**: Pi connects the `mcp.json` server and marks the registered catalog entry overridden (visible via `/mcp` or `pi mcp` status); the bridge reaches the `mcp.json` server. Resource reads are **not** bridged in this beta.
 
 ## Enable / disable
