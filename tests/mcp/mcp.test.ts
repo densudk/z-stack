@@ -15,6 +15,7 @@ import {
 	formatCatalogSearch,
 	formatBridgeResult,
 	describeEntry,
+	catalogSection,
 	mcpToolName,
 	coerceToolArgs,
 	type CatalogLoadResult,
@@ -45,9 +46,11 @@ test("catalog reads one file per server", () => {
 	const files = catalog.entries.find((entry) => entry.name === "files");
 	assert.ok(files);
 	assert.equal(files?.config.command, "node");
-	assert.match(describeEntry(files ?? { name: "", config: {}, source: "" }), /server\.js — File operations/);
+	assert.match(describeEntry(files ?? { name: "", config: {}, source: "" }), /files: node — File operations/);
+	assert.ok(!describeEntry(files ?? { name: "", config: {}, source: "" }).includes("server.js"), "stdio args never print");
 	const remote = catalog.entries.find((entry) => entry.name === "remote");
-	assert.match(describeEntry(remote ?? { name: "", config: {}, source: "" }), /https:\/\/example\.com\/mcp/);
+	assert.match(describeEntry(remote ?? { name: "", config: {}, source: "" }), /^remote: https:\/\/example\.com$/);
+	assert.ok(!describeEntry(remote ?? { name: "", config: {}, source: "" }).includes("/mcp"), "URL paths never print");
 	rmSync(catalog.root, { recursive: true, force: true });
 });
 
@@ -84,6 +87,8 @@ test("missing catalog root is not an error", () => {
 
 test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	const root = "/agent/mcp";
+	// Catalog invocations need the server known to the session (finding 3); search does not.
+	const known = new Set(["files"]);
 	assert.equal(parseBridgeCommand("grep -r foo .", root), undefined);
 	assert.equal(parseBridgeCommand("cd mcp && ls", root), undefined);
 	assert.equal(parseBridgeCommand("echo mcp/files", root), undefined);
@@ -94,43 +99,151 @@ test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	assert.deepEqual(parseBridgeCommand("./mcp/search", root), { kind: "search", terms: [] });
 	assert.deepEqual(parseBridgeCommand("mcp", root), { kind: "search", terms: [] });
 
-	const abs = parseBridgeCommand(`${root}/files/tools/read --path a.txt`, root);
+	const abs = parseBridgeCommand(`${root}/files/tools/read --path a.txt`, root, known);
 	assert.deepEqual(abs, { kind: "tool", server: "files", tool: "read", args: { path: "a.txt" }, help: false, pretty: false });
 
-	const tool = parseBridgeCommand("mcp/files/tools/read --path=a.txt --pretty", root);
+	const tool = parseBridgeCommand("mcp/files/tools/read --path=a.txt --pretty", root, known);
 	assert.deepEqual(tool, { kind: "tool", server: "files", tool: "read", args: { path: "a.txt" }, help: false, pretty: true });
 
-	const json = parseBridgeCommand(`mcp/files/tools/write '{"path": "a.txt", "content": "hi"}'`, root);
+	const json = parseBridgeCommand(`mcp/files/tools/write '{"path": "a.txt", "content": "hi"}'`, root, known);
 	assert.equal(json?.kind, "tool");
 	assert.deepEqual((json as { json?: unknown }).json, { path: "a.txt", content: "hi" });
 
-	const mixed = parseBridgeCommand(`mcp/files/tools/write '{"path":"a.txt"}' --content=hi`, root);
+	const mixed = parseBridgeCommand(`mcp/files/tools/write '{"path":"a.txt"}' --content=hi`, root, known);
 	assert.equal(mixed?.kind, "tool");
 	assert.deepEqual((mixed as { json?: unknown }).json, { path: "a.txt" });
 	assert.deepEqual((mixed as { args?: unknown }).args, { content: "hi" });
 
-	const help = parseBridgeCommand("mcp/files/tools/read --help", root);
+	const help = parseBridgeCommand("mcp/files/tools/read --help", root, known);
 	assert.equal((help as { help?: boolean }).help, true);
 
-	const serverHelp = parseBridgeCommand("mcp/files --help", root);
+	const serverHelp = parseBridgeCommand("mcp/files --help", root, known);
 	assert.deepEqual(serverHelp, { kind: "server-help", server: "files" });
+});
+
+test("mcp paths that are not catalog calls run as shell commands", () => {
+	const root = "/agent/mcp";
+	// Regression: `mcp/server.py`, `./mcp/run.sh` and `<root>/run.sh` were claimed by
+	// the bridge and errored instead of running as shell commands.
+	assert.equal(parseBridgeCommand("mcp/server.py", root), undefined);
+	assert.equal(parseBridgeCommand("./mcp/run.sh", root), undefined);
+	assert.equal(parseBridgeCommand(`${root}/run.sh`, root), undefined);
+	assert.equal(parseBridgeCommand("mcp/notes.txt", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/server.py --flag", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/foo.bar baz", root), undefined);
+	// Single-token paths for servers the session does not know fall through too
+	// (finding 3): the decision is session knowledge, not the name's shape.
+	assert.equal(parseBridgeCommand("mcp/files", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/files --help", root), undefined);
+	// Real catalog shapes keep working for known servers.
+	assert.deepEqual(parseBridgeCommand("mcp/files --help", root, new Set(["files"])), { kind: "server-help", server: "files" });
+	assert.deepEqual(parseBridgeCommand("mcp/search", root), { kind: "search", terms: [] });
+	// Malformed calls that do name a known server still error clearly.
+	assert.equal(parseBridgeCommand("mcp/files/resources/readme", root, new Set(["files"]))?.kind, "unsupported");
+});
+
+test("catalog-shaped versus shell is decided by session knowledge, not name shape", () => {
+	const root = "/agent/mcp";
+	// Regression (finding 3): `mcp/build` — a plain script in a project's mcp/
+	// directory — parsed as a server invocation because the first token's shape
+	// alone decided. The decision is now by what the session knows.
+	assert.equal(parseBridgeCommand("mcp/build", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/build --help", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/build.sh", root), undefined);
+	const known = new Set(["build"]);
+	assert.deepEqual(parseBridgeCommand("mcp/build", root, known), { kind: "server-help", server: "build" });
+	assert.deepEqual(parseBridgeCommand("mcp/build --help", root, known), { kind: "server-help", server: "build" });
+	assert.deepEqual(parseBridgeCommand("mcp/build/tools/read", root, known), { kind: "tool", server: "build", tool: "read", args: {}, help: false, pretty: false });
+	// A dot can never be a server name, so the script path stays a shell command.
+	assert.equal(parseBridgeCommand("mcp/build.sh", root, known), undefined);
+	// The /tools shape stays catalog-shaped for unknown servers too: a clear
+	// not-registered error from the tool layer, not a confusing shell failure.
+	assert.equal(parseBridgeCommand("mcp/githb/tools/x", root)?.kind, "tool");
+	assert.deepEqual(parseBridgeCommand("mcp/githb/tools/x", root, new Set()), { kind: "tool", server: "githb", tool: "x", args: {}, help: false, pretty: false });
+	// search always works, known or not.
+	assert.deepEqual(parseBridgeCommand("mcp/search foo", root), { kind: "search", terms: ["foo"] });
+	assert.deepEqual(parseBridgeCommand("mcp/search", root), { kind: "search", terms: [] });
+	assert.deepEqual(parseBridgeCommand("mcp/search foo", root, new Set()), { kind: "search", terms: ["foo"] });
+});
+
+test("describeEntry never prints credentials from URL or stdio transports", () => {
+	// Regression (finding 2): the old redaction stripped only query and fragment, so
+	// userinfo, path tokens, and stdio args still reached the model (catalog prompt
+	// section and mcp/search output). Transport details that can carry credentials
+	// are not printed at all: URLs show only their origin, stdio only the command basename.
+	const cases: Array<{ name: string; config: Record<string, unknown>; secrets: string[] }> = [
+		{ name: "query-secret", config: { url: "https://host.example/mcp?token=QUERYSECRET42#frag", description: "Query demo" }, secrets: ["QUERYSECRET42", "token=", "#frag", "/mcp"] },
+		{ name: "userinfo-secret", config: { url: "https://user:USERINFOSECRET1@host.example/mcp", description: "Userinfo demo" }, secrets: ["USERINFOSECRET1", "user:", "@host.example"] },
+		{ name: "path-token-secret", config: { url: "https://hooks.example.com/services/T000A/B000B/PATHSECRET2", description: "Path demo" }, secrets: ["PATHSECRET2", "services/T000A", "T000A", "B000B"] },
+		{ name: "invalid-url", config: { url: "not-a-url at all", description: "Broken demo" }, secrets: ["not-a-url"] },
+		{ name: "stdio-args-secret", config: { command: "npx", args: ["-y", "server-x", "--api-key", "STDIOSECRET3"], description: "Stdio demo" }, secrets: ["STDIOSECRET3", "--api-key", "server-x"] },
+	];
+	const catalog = makeCatalog(Object.fromEntries(cases.map((item) => [item.name, item.config])));
+	const outputs = [
+		...catalog.entries.map((entry) => describeEntry(entry)),
+		formatCatalogSearch(catalog, []).text,
+		catalogSection(catalog.root, catalog),
+	];
+	for (const item of cases) {
+		for (const secret of item.secrets) {
+			for (const output of outputs)
+				assert.ok(!output.includes(secret), `${item.name}: "${secret}" must never appear in model-facing output`);
+		}
+	}
+	// The neutral placeholders and the kept parts.
+	assert.match(describeEntry(catalog.entries.find((entry) => entry.name === "query-secret") ?? { name: "", config: {}, source: "" }), /query-secret: https:\/\/host\.example — Query demo/);
+	assert.match(describeEntry(catalog.entries.find((entry) => entry.name === "invalid-url") ?? { name: "", config: {}, source: "" }), /invalid-url: \(remote\) — Broken demo/);
+	assert.match(describeEntry(catalog.entries.find((entry) => entry.name === "stdio-args-secret") ?? { name: "", config: {}, source: "" }), /stdio-args-secret: npx — Stdio demo/);
+	rmSync(catalog.root, { recursive: true, force: true });
+});
+
+test("a normal entry still shows name, description, host, and command basename", () => {
+	const catalog = makeCatalog({
+		files: { command: "/usr/local/bin/file-server", args: ["serve.js", "--port", "8080"], description: "File operations" },
+		weather: { url: "https://weather.example:8443/mcp/v1", description: "Weather forecasts" },
+	});
+	const files = catalog.entries.find((entry) => entry.name === "files") ?? { name: "", config: {}, source: "" };
+	const weather = catalog.entries.find((entry) => entry.name === "weather") ?? { name: "", config: {}, source: "" };
+	assert.equal(describeEntry(files), "files: file-server — File operations");
+	assert.equal(describeEntry(weather), "weather: https://weather.example:8443 — Weather forecasts");
+	const search = formatCatalogSearch(catalog, []).text;
+	assert.match(search, /files: file-server — File operations/);
+	assert.match(search, /weather: https:\/\/weather\.example:8443 — Weather forecasts/);
+	const section = catalogSection(catalog.root, catalog);
+	assert.match(section, /files: file-server — File operations/);
+	assert.match(section, /weather: https:\/\/weather\.example:8443 — Weather forecasts/);
+	assert.ok(!section.includes("serve.js") && !section.includes("/mcp/v1"), "args and URL paths stay out");
+	rmSync(catalog.root, { recursive: true, force: true });
+});
+
+test("search output says when it was truncated", () => {
+	const entries: Record<string, unknown> = {};
+	for (let i = 0; i < 4000; i++)
+		entries[`server-${String(i).padStart(4, "0")}`] = { command: "node", args: [`s${i}.js`], description: "x".repeat(200) };
+	const catalog = makeCatalog(entries, true);
+	const result = formatCatalogSearch(catalog, []);
+	assert.match(result.text, /truncated to the last 25KB \/ 2000 lines/, "the truncation is stated");
+	assert.ok(!result.text.includes("server-0000:"), "early entries are cut");
+	assert.ok(result.text.includes("server-3999:"), "late entries survive the tail window");
+	rmSync(catalog.root, { recursive: true, force: true });
 });
 
 test("bridge rejects unsupported shapes with clear messages", () => {
 	const root = "/agent/mcp";
-	const resources = parseBridgeCommand("mcp/files/resources/readme", root);
+	const known = new Set(["files"]);
+	const resources = parseBridgeCommand("mcp/files/resources/readme", root, known);
 	assert.equal(resources?.kind, "unsupported");
 	assert.match((resources as { message?: string }).message ?? "", /resource reads are not bridged/);
 
-	const positional = parseBridgeCommand("mcp/files/tools/read plain-text", root);
+	const positional = parseBridgeCommand("mcp/files/tools/read plain-text", root, known);
 	assert.equal(positional?.kind, "unsupported");
 	assert.match((positional as { message?: string }).message ?? "", /not valid JSON/);
 
-	const missingValue = parseBridgeCommand("mcp/files/tools/read --path", root);
+	const missingValue = parseBridgeCommand("mcp/files/tools/read --path", root, known);
 	assert.equal(missingValue?.kind, "unsupported");
 	assert.match((missingValue as { message?: string }).message ?? "", /missing its value/);
 
-	const twoJson = parseBridgeCommand('mcp/files/tools/x {"a":1} {"b":2}', root);
+	const twoJson = parseBridgeCommand('mcp/files/tools/x {"a":1} {"b":2}', root, known);
 	assert.equal(twoJson?.kind, "unsupported");
 });
 
@@ -152,8 +265,8 @@ test("search output lists matches and catalog problems, bounded", () => {
 		weather: { url: "https://weather.example/mcp", description: "Weather forecasts" },
 	});
 	const all = formatCatalogSearch(catalog, []);
-	assert.match(all.text, /files: node server\.js — File operations/);
-	assert.match(all.text, /weather: https:\/\/weather\.example\/mcp/);
+	assert.match(all.text, /files: node — File operations/);
+	assert.match(all.text, /weather: https:\/\/weather\.example — /);
 	assert.match(all.text, /Invoke with: mcp\/<server>\/tools\/<tool>/);
 
 	const matched = formatCatalogSearch(catalog, ["weather"]);

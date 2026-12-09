@@ -184,8 +184,14 @@ export type BridgeInvocation =
  * `mcp/search [terms]`, `mcp/<server> --help`, and
  * `mcp/<server>/tools/<tool> [--help] [--pretty] [--name value | --name=value | JSON object]`.
  * Stdin piping is not supported in the beta. Returns undefined for ordinary commands.
+ *
+ * `knownServers` (the session catalog snapshot plus servers with registered tools)
+ * decides catalog-shaped versus shell: a path is catalog-shaped iff its first token is
+ * "search", is in `knownServers`, or its second token is exactly "tools" (so a typo such
+ * as mcp/githb/tools/x still gets a clear not-registered error). Anything else returns
+ * undefined and runs in bash. Pure, no Pi imports.
  */
-export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvocation | undefined {
+export function parseBridgeCommand(command: string, mcpRoot: string, knownServers?: ReadonlySet<string>): BridgeInvocation | undefined {
 	const trimmed = command.trim();
 	if (!trimmed)
 		return undefined;
@@ -223,12 +229,17 @@ export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvo
 
 	if (rest.length === 0)
 		return { kind: "search", terms: [] };
+	// Catalog-shaped versus shell is decided by what the session knows, not by the first
+	// token's shape: a path is catalog-shaped iff its first token is "search", names a
+	// known server, or its second token is exactly "tools". Everything else runs in bash —
+	// mcp/build, mcp/build --help, mcp/build.sh, ./mcp/run.sh, and <mcpRoot>/run.sh —
+	// even when the first token would look like a server name.
+	if (rest[0] !== "search" && !knownServers?.has(rest[0]) && rest[1] !== "tools")
+		return undefined;
 	if (rest[0] === "search")
 		return { kind: "search", terms: rest.slice(1) };
 
 	const server = rest[0];
-	if (!SERVER_NAME_PATTERN.test(server))
-		return { kind: "unsupported", message: `Invalid server name "${server}" in the MCP catalog invocation` };
 	if (rest.length === 1 || rest[1] === "--help") {
 		// mcp/<server> --help lists the server's tools.
 		return { kind: "server-help", server };
@@ -385,14 +396,36 @@ function sanitize(value: string): string {
 	return value.replace(/[^A-Za-z0-9_]/g, "_");
 }
 
-/** One-line summary of a catalog entry for search/help output. `toolCount` is the number of tools the live registry has for it. */
+/** Origin (protocol//host[:port]) of a URL for catalog summaries; undefined when the
+ * URL does not parse, so callers print a neutral placeholder instead. */
+function originOf(url: string): string | undefined {
+	try {
+		const parsed = new URL(url);
+		return `${parsed.protocol}//${parsed.host}`;
+	}
+	catch {
+		return undefined;
+	}
+}
+
+/** Last path segment of a command, for catalog summaries: the arguments never print. */
+function commandBasename(command: string): string {
+	const afterSeparator = command.slice(Math.max(command.lastIndexOf("/"), command.lastIndexOf("\\")) + 1);
+	return afterSeparator || command;
+}
+
+/** One-line summary of a catalog entry for search/help output. `toolCount` is the
+ * number of tools the live registry has for it. Transport details that can carry
+ * credentials never reach the prompt or search output: URL entries print only their
+ * origin (no userinfo, path, query, or fragment; "(remote)" when the URL does not
+ * parse), and stdio entries print only the basename of the command (never its args). */
 export function describeEntry(entry: CatalogEntry, toolCount?: number): string {
 	const config = entry.config;
 	const description = typeof config.description === "string" ? config.description.trim().split("\n")[0] : "";
 	const transport = typeof config.command === "string"
-		? [config.command, ...(Array.isArray(config.args) ? config.args.map(String) : [])].join(" ")
+		? commandBasename(config.command)
 		: typeof config.url === "string"
-			? config.url
+			? originOf(config.url) ?? "(remote)"
 			: "";
 	const detail = transport ? `${transport}${description ? ` — ${description}` : ""}` : description || "(no description)";
 	// The catalog is static files; the registry is live. Say which one you are looking at.
@@ -436,7 +469,41 @@ export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[],
 	}
 	const text = lines.join("\n");
 	const excerpt = tailExcerpt(Buffer.from(text, "utf8"), OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES);
+	if (excerpt.truncated)
+		excerpt.text += `\n\n[Catalog search output truncated to the last ${OUTPUT_MAX_BYTES / 1024}KB / ${OUTPUT_MAX_LINES} lines.]`;
 	return { text: excerpt.text, isError: false };
+}
+
+/** The prompt section pointing the model at the catalog. Pure presentation of a
+ * catalog snapshot; kept here so the deterministic tests can exercise it. */
+export function catalogSection(mcpRoot: string, catalog: CatalogLoadResult): string {
+	const lines = [
+		`MCP servers for this session are cataloged under ${mcpRoot} (one JSON entry per server under servers/, mcpServers-shaped; a single servers.json also works).`,
+		`They are loaded natively by Pi — no mount, no preloaded schemas. Servers are registered at session start; catalog changes (adding or removing entries) take effect after /reload, so this session keeps what it started with.`,
+		``,
+		`From bash:`,
+		`- mcp/search [terms] — list or search the local catalog snapshot`,
+		`- mcp/<server>/tools/<tool> --help — show a tool; mcp/<server> --help lists a server's tools`,
+		`- mcp/<server>/tools/<tool> --name value — invoke a tool (or --name=value, or one single-quoted JSON object; add --pretty for JSON output)`,
+		``,
+		`These are not shell commands: the bridge parses them itself, so pipes, redirects, and && chaining are unavailable — one invocation per call. Output is already bounded to 25KB, so there is nothing to pipe into head.`,
+		`A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
+	];
+	if (catalog.entries.length > 0) {
+		lines.push(``, `Catalog:`);
+		lines.push(...catalog.entries.map((entry) => `- ${describeEntry(entry)}`));
+	}
+	else if (!catalog.rootExists) {
+		lines.push(``, `The catalog root does not exist yet. Create ${mcpRoot}/servers/<name>.json entries (mcpServers shape: command/args/env/cwd for stdio, url/headers for HTTP, plus description) to add servers.`);
+	}
+	else {
+		lines.push(``, `No catalog servers found under ${mcpRoot}/servers yet.`);
+	}
+	if (catalog.errors.length > 0) {
+		lines.push(``, `Catalog problems:`);
+		lines.push(...catalog.errors.slice(0, 20).map((error) => `- ${error}`));
+	}
+	return lines.join("\n");
 }
 
 /** Levenshtein distance; substring matching misses transpositions like "tims" for "times". */

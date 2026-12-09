@@ -10,7 +10,8 @@
  *   (catalog search + one tool invocation).
  */
 
-import { writeFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -73,6 +74,13 @@ export default function (pi: ExtensionAPI) {
 
 			await call("inline-success", "bash", { command: "echo probe-inline-ok" });
 			await call("nonzero-exit", "bash", { command: "exit 3" });
+
+			// SC7: an mcp/... path that is not a catalog call runs as a shell command
+			// (only paths naming a server or the "search" operation stay catalog-shaped).
+			const pyPath = await call("mcp-path-runs-as-shell", "bash", { command: "mcp/missing-server.py" });
+			results.push({ label: "mcp-path-runs-as-shell", passed: pyPath.isError && /No such file|command not found/.test(pyPath.text) && !/Invalid server name/.test(pyPath.text), text: pyPath.text.slice(0, 160) });
+			const blank = await call("blank-command", "bash", { command: "   " });
+			results.push({ label: "blank-command-rejected", passed: blank.isError && /empty/i.test(blank.text), text: blank.text.slice(0, 160) });
 			await call("invalid-timeout", "bash", { command: "true", timeout: 99999 });
 			await call("withdrawn-read", "read", { path: "whatever" });
 			await call("withdrawn-codemode", "codemode", {});
@@ -141,6 +149,29 @@ export default function (pi: ExtensionAPI) {
 			if (precedenceServer) {
 				const prec = await call("mcp-precedence", "bash", { command: `mcp/${precedenceServer}/tools/read_text_file --path stock-file.txt` });
 				results.push({ label: "mcp-precedence-result", passed: !prec.isError && /from-mcp-json/.test(prec.text), text: prec.text.slice(0, 200) });
+			}
+
+			// SC4 drift: apply the mid-session catalog change inside this turn, then verify the
+			// session snapshot is unaffected. The catalog is read once at session start: a server
+			// removed from disk stays reachable, one added mid-session stays unreachable, and
+			// search keeps listing the snapshot.
+			const driftCatalog = process.env.ZSTACK_LIVE_DRIFT_CATALOG;
+			if (driftCatalog && MCP_SERVER) {
+				const filesEntry = join(driftCatalog, `${MCP_SERVER}.json`);
+				if (existsSync(filesEntry)) {
+					const config = JSON.parse(readFileSync(filesEntry, "utf8"));
+					rmSync(filesEntry);
+					writeFileSync(join(driftCatalog, "extra.json"), JSON.stringify({
+						...config,
+						description: "Drift-added server; must stay unreachable and unadvertised this session.",
+					}, null, 2));
+					const removed = await call("drift-removed-call", "bash", { command: `mcp/${MCP_SERVER}/tools/read_text_file --path hello.txt` });
+					results.push({ label: "drift-removed-still-callable", passed: !removed.isError && /hello z-stack/.test(removed.text), text: removed.text.slice(0, 200) });
+					const added = await call("drift-added-call", "bash", { command: "mcp/extra/tools/read_text_file --path hello.txt" });
+					results.push({ label: "drift-added-not-callable", passed: added.isError, text: added.text.slice(0, 200) });
+					const searched = await call("drift-search", "bash", { command: "mcp/search" });
+					results.push({ label: "drift-search-snapshot", passed: searched.text.includes(`${MCP_SERVER}:`) && !searched.text.includes("extra:"), text: searched.text.slice(0, 200) });
+				}
 			}
 
 			writeFileSync(PROBE_OUT, JSON.stringify(results, null, 2));

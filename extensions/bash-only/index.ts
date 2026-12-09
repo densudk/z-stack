@@ -29,7 +29,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { JobManager, readLogTail, summarizeView, type JobView } from "./jobs.ts";
-import { loadCatalog, describeEntry } from "./mcp.ts";
+import { catalogSection, loadCatalog } from "./mcp.ts";
 import { createBashOnlyTool } from "./tool.ts";
 import { HANDOFF_MS_DEFAULT, NOTICE_EXCERPT_BYTES } from "./shapes.ts";
 
@@ -42,14 +42,14 @@ const MCP_CATALOG_SECTION = "mcp_catalog";
 /** Completion notice custom type; one message per detached job. */
 const JOB_NOTICE_TYPE = "zstack-job";
 
-function readHandoffMs(): number {
+function readHandoffMs(): { ms: number; problem?: string } {
 	const raw = process.env.ZSTACK_HANDOFF_MS;
 	if (!raw)
-		return HANDOFF_MS_DEFAULT;
+		return { ms: HANDOFF_MS_DEFAULT };
 	const value = Number(raw);
 	if (!Number.isFinite(value) || value <= 0)
-		return HANDOFF_MS_DEFAULT;
-	return value;
+		return { ms: HANDOFF_MS_DEFAULT, problem: `ZSTACK_HANDOFF_MS="${raw}" is not a positive number of milliseconds; using ${HANDOFF_MS_DEFAULT}ms` };
+	return { ms: value };
 }
 
 function sessionEnv(ctx: ExtensionContext): Record<string, string | undefined> {
@@ -81,6 +81,18 @@ function withdrawnStub(name: string) {
 		description: `Withdrawn by the z-stack bash-only beta. Use the bash tool instead.`,
 		parameters: Type.Object({}),
 		exposure: "hidden" as const,
+		// The built-in MCP extension warns "MCP tools are only reachable from the
+		// codemode or tool_search tool, but neither is active; they cannot be called."
+		// (exact warning text, verified against Pi 1.8.0) when a catalog server exists
+		// and no registered tool declares reachesTools for codemode/tool_search: its
+		// heuristic is tools.some(tool => tool.name === "codemode" or "tool_search" &&
+		// tool.reachesTools) over the reachable set. If a Pi upgrade changes the
+		// heuristic or the text, this is where the false warning reappears. The bash
+		// bridge reaches MCP tools through bash, so mark the withdrawn tool_search as a
+		// reaching tool: hidden exposure means activation paths ignore it and the
+		// provider never sees it, so the withdrawal semantics are unchanged while the
+		// false warning stays quiet.
+		...(name === "tool_search" ? { reachesTools: () => "all" as const } : {}),
 		async execute() {
 			return {
 				content: [{ type: "text", text: `${name} is withdrawn in the bash-only beta; use bash.` }],
@@ -88,36 +100,6 @@ function withdrawnStub(name: string) {
 			};
 		},
 	};
-}
-
-function catalogSection(mcpRoot: string, catalog: ReturnType<typeof loadCatalog>): string {
-	const lines = [
-		`MCP servers for this session are cataloged under ${mcpRoot} (one JSON entry per server under servers/, mcpServers-shaped; a single servers.json also works).`,
-		`They are loaded natively by Pi — no mount, no preloaded schemas.`,
-		``,
-		`From bash:`,
-		`- mcp/search [terms] — list or search the local catalog snapshot`,
-		`- mcp/<server>/tools/<tool> --help — show a tool; mcp/<server> --help lists a server's tools`,
-		`- mcp/<server>/tools/<tool> --name value — invoke a tool (or --name=value, or one single-quoted JSON object; add --pretty for JSON output)`,
-		``,
-		`These are not shell commands: the bridge parses them itself, so pipes, redirects, and && chaining are unavailable — one invocation per call. Output is already bounded to 25KB, so there is nothing to pipe into head.`,
-		`A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
-	];
-	if (catalog.entries.length > 0) {
-		lines.push(``, `Catalog:`);
-		lines.push(...catalog.entries.map((entry) => `- ${describeEntry(entry)}`));
-	}
-	else if (!catalog.rootExists) {
-		lines.push(``, `The catalog root does not exist yet. Create ${mcpRoot}/servers/<name>.json entries (mcpServers shape: command/args/env/cwd for stdio, url/headers for HTTP, plus description) to add servers.`);
-	}
-	else {
-		lines.push(``, `No catalog servers found under ${mcpRoot}/servers yet.`);
-	}
-	if (catalog.errors.length > 0) {
-		lines.push(``, `Catalog problems:`);
-		lines.push(...catalog.errors.slice(0, 20).map((error) => `- ${error}`));
-	}
-	return lines.join("\n");
 }
 
 export default function (pi: ExtensionAPI) {
@@ -128,10 +110,36 @@ export default function (pi: ExtensionAPI) {
 	const mcpRoot = process.env.ZSTACK_MCP_ROOT
 		? resolve(process.env.ZSTACK_MCP_ROOT)
 		: join(getAgentDir(), "mcp");
-	const handoffMs = readHandoffMs();
+	const handoff = readHandoffMs();
+	let handoffProblemReported = false;
 
 	let jobs: JobManager | undefined;
 	let sessionActive = false;
+	// Catalog snapshot registered at session start. The prompt section and the bridge
+	// describe only this snapshot, so mid-session catalog-file changes never drift
+	// what is advertised or reachable (they apply after /reload).
+	let sessionCatalog: ReturnType<typeof loadCatalog> | undefined;
+
+	// Servers this session knows: the catalog snapshot plus every server with registered
+	// tools. Tool names are mcp__<server>__<tool> — the same mapping tool.ts builds server
+	// prefixes from (mcpServerToolPrefix) — so the server part is recovered from each
+	// registered tool name. Servers can be reachable without a catalog entry: an mcp.json
+	// server wins over a same-named catalog entry and is known only through its tools.
+	// Before session_start the set is empty; mcp/search still works.
+	function knownServers(): ReadonlySet<string> {
+		const servers = new Set<string>();
+		for (const entry of sessionCatalog?.entries ?? [])
+			servers.add(entry.name);
+		for (const tool of pi.getAllTools()) {
+			if (!tool.name.startsWith("mcp__"))
+				continue;
+			const body = tool.name.slice("mcp__".length);
+			const separator = body.indexOf("__");
+			if (separator > 0)
+				servers.add(body.slice(0, separator));
+		}
+		return servers;
+	}
 
 	function notifyCompletion(view: JobView): void {
 		const excerpt = readLogTail(view.stdoutLog, NOTICE_EXCERPT_BYTES, 50);
@@ -168,8 +176,13 @@ export default function (pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		sessionActive = true;
+		// Report an invalid ZSTACK_HANDOFF_MS once instead of silently ignoring it.
+		if (handoff.problem && !handoffProblemReported) {
+			handoffProblemReported = true;
+			ctx.ui.notify(handoff.problem, "warning");
+		}
 		// 1. The bash override replaces the built-in bash.
-		pi.registerTool(createBashOnlyTool({ pi, mcpRoot, getJobs: () => jobs }));
+		pi.registerTool(createBashOnlyTool({ pi, mcpRoot, getJobs: () => jobs, getCatalog: () => sessionCatalog, getKnownServers: () => knownServers() }));
 		// 2. Withdraw everything else: tools cannot be unregistered, so re-register
 		//    each other tool with hidden exposure (the documented withdraw path).
 		const present = new Set(pi.getAllTools().map((tool) => tool.name));
@@ -190,6 +203,7 @@ export default function (pi: ExtensionAPI) {
 		//    of declarations and out of every activation path (tool_search is withdrawn);
 		//    they are bridge-callable only.
 		const catalog = loadCatalog(mcpRoot);
+		sessionCatalog = catalog;
 		const registrationErrors: string[] = [];
 		for (const entry of catalog.entries) {
 			try {
@@ -212,7 +226,7 @@ export default function (pi: ExtensionAPI) {
 			shell: shellConfig.shell,
 			shellArgs: shellConfig.args,
 			env: () => sessionEnv(ctx),
-			handoffMs,
+			handoffMs: handoff.ms,
 			onNaturalTerminal: notifyCompletion,
 		});
 
@@ -234,10 +248,18 @@ export default function (pi: ExtensionAPI) {
 	// line when it does. Our section stands alone otherwise.
 	pi.on("before_agent_start", async (event) => {
 		const { sections } = event.systemPromptOptions;
-		const catalogNow = loadCatalog(mcpRoot);
-		sections[MCP_CATALOG_SECTION] = catalogSection(mcpRoot, catalogNow);
+		// Render from the session snapshot, never from disk: before_agent_start runs every
+		// turn, and a disk re-read would advertise catalog entries this session never
+		// registered (added mid-session) or still reach (removed mid-session).
+		const catalog = sessionCatalog;
+		// session_start always precedes before_agent_start, but if it somehow has not run
+		// yet there is no snapshot to describe: leave the section unset rather than
+		// advertising a catalog this session never registered.
+		if (!catalog)
+			return;
+		sections[MCP_CATALOG_SECTION] = catalogSection(mcpRoot, catalog);
 		const serversSection = sections["mcp_servers"];
-		if (typeof serversSection === "string" && catalogNow.entries.length > 0)
+		if (typeof serversSection === "string" && catalog.entries.length > 0)
 			sections["mcp_servers"] = `${serversSection}\nCatalog servers under ${mcpRoot} are reachable from bash, but mcp/... invocations are parsed by the bridge, not by a shell: no pipes, redirects, or && chaining. Search with mcp/search, read a tool with --help, then invoke it.`;
 	});
 
