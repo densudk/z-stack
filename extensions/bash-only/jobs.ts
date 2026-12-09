@@ -19,6 +19,7 @@ import {
 	KILL_GRACE_MS,
 	INLINE_COMBINED_MAX_BYTES,
 	OUTPUT_MAX_BYTES,
+	OUTPUT_MAX_LINES,
 	formatDuration,
 	tailExcerpt,
 	type Excerpt,
@@ -376,27 +377,44 @@ export class JobManager {
 		return readLogSlice(path, cursor, OUTPUT_MAX_BYTES);
 	}
 
-	/** Wait until terminal or `maxWaitMs`, whichever comes first. Aborts return the current state. */
+	/** Wait until terminal or `maxWaitMs`, whichever comes first. Aborts return the current state.
+	 * The bounded-wait timer and the abort listener are cleaned up when the call returns. */
 	async watch(jobId: string, maxWaitMs: number, signal?: AbortSignal): Promise<JobView | undefined> {
 		const job = this.#jobs.get(jobId);
 		if (!job)
 			return undefined;
 		if (job.outcome !== "running")
 			return this.view(job);
-		await Promise.race([
-			job.settledPromise,
-			new Promise((resolve) => setTimeout(resolve, maxWaitMs)),
-			signal
-				? new Promise((resolve) => {
-					if (signal.aborted) {
-						resolve(undefined);
-						return;
-					}
-					signal.addEventListener("abort", () => resolve(undefined), { once: true });
-				})
-				: new Promise(() => { }),
-		]);
-		return this.view(job);
+		return await new Promise<JobView>((resolve) => {
+			let timer: NodeJS.Timeout | undefined;
+			const cleanup = () => {
+				if (timer) {
+					clearTimeout(timer);
+					timer = undefined;
+				}
+				signal?.removeEventListener("abort", onAbort);
+			};
+			const onAbort = () => {
+				cleanup();
+				resolve(this.view(job));
+			};
+			timer = setTimeout(() => {
+				cleanup();
+				resolve(this.view(job));
+			}, maxWaitMs);
+			if (signal) {
+				if (signal.aborted) {
+					cleanup();
+					resolve(this.view(job));
+					return;
+				}
+				signal.addEventListener("abort", onAbort, { once: true });
+			}
+			job.settledPromise.then((view) => {
+				cleanup();
+				resolve(view);
+			});
+		});
 	}
 
 	/** SIGTERM the group, SIGKILL after grace. Terminal jobs return their state unchanged. */
@@ -425,7 +443,10 @@ export class JobManager {
 		}
 		const deadline = this.#now() + this.#killGraceMs + 1000;
 		while (this.#now() < deadline) {
-			if (targets.every((job) => job.outcome !== "running"))
+			// Wait for terminal state and closed stdio: a settled job whose group still
+			// holds the pipes (a SIGTERM-ignoring descendant) is only done once the
+			// SIGKILL escalation lands and the pipes reach EOF.
+			if (targets.every((job) => job.outcome !== "running" && job.stdioClosed))
 				break;
 			await new Promise((resolve) => setTimeout(resolve, 25));
 		}
@@ -535,12 +556,21 @@ export class JobManager {
 				this.#armIdleTimer(job);
 			if (job.detached || job.outcome !== "running")
 				return;
-			if (job.combinedBytes >= INLINE_COMBINED_MAX_BYTES) {
-				job.combinedOverflow = true;
-				return;
-			}
 			job.combined.push(chunk);
 			job.combinedBytes += chunk.length;
+			if (job.combinedBytes <= INLINE_COMBINED_MAX_BYTES)
+				return;
+			job.combinedOverflow = true;
+			// Keep the newest bytes within the cap so the tail excerpt shows the end of the
+			// output, not its beginning: drop whole oldest chunks first, then trim an
+			// oversized single chunk to its last INLINE_COMBINED_MAX_BYTES bytes.
+			while (job.combined.length > 1 && job.combinedBytes > INLINE_COMBINED_MAX_BYTES)
+				job.combinedBytes -= job.combined.shift()?.length ?? 0;
+			if (job.combinedBytes > INLINE_COMBINED_MAX_BYTES) {
+				const last = job.combined[job.combined.length - 1];
+				job.combined = [Buffer.from(last.subarray(last.length - INLINE_COMBINED_MAX_BYTES))];
+				job.combinedBytes = INLINE_COMBINED_MAX_BYTES;
+			}
 		};
 		shelling.stdout?.on("data", onData);
 		shelling.stderr?.on("data", onData);
@@ -566,6 +596,8 @@ export class JobManager {
 			job.stdoutEof = true;
 		if (!shelling.stderr)
 			job.stderrEof = true;
+		if (job.stdoutEof && job.stderrEof)
+			job.stdioClosed = true;
 		shelling.onExit((code, signal) => {
 			job.childExited = true;
 			job.exitCodeObserved = code;
@@ -663,8 +695,10 @@ export class JobManager {
 		if (!job.killTimer) {
 			job.killTimer = setTimeout(() => {
 				job.killTimer = undefined;
-				if (job.outcome === "running")
-					job.shelling?.kill("SIGKILL");
+				// Escalate even when the job already settled: a backgrounded descendant that
+				// ignores SIGTERM can still hold the pipes, and shutdownAll relies on this
+				// escalation to reap it. Killing a dead group is a no-op.
+				job.shelling?.kill("SIGKILL");
 			}, this.#killGraceMs);
 		}
 	}

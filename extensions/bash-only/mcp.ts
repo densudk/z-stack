@@ -184,6 +184,13 @@ export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvo
 		return undefined;
 	}
 
+	// A single token after the root is a shell path unless it names a catalog
+	// operation or a server: `mcp/server.py`, `./mcp/run.sh` and
+	// `<mcpRoot>/run.sh` must fall through to bash instead of erroring as
+	// catalog calls. Multi-token paths stay catalog-shaped and keep erroring.
+	if (rest.length === 1 && rest[0] !== "search" && !SERVER_NAME_PATTERN.test(rest[0]))
+		return undefined;
+
 	if (rest.length === 0)
 		return { kind: "search", terms: [] };
 	if (rest[0] === "search")
@@ -328,13 +335,18 @@ function sanitize(value: string): string {
 }
 
 /** One-line summary of a catalog entry for search/help output. */
+/** Strip query and fragment from a URL so tokens in it never reach the prompt or search output. */
+function redactUrl(url: string): string {
+	return url.replace(/[?#].*$/, "");
+}
+
 export function describeEntry(entry: CatalogEntry): string {
 	const config = entry.config;
 	const description = typeof config.description === "string" ? config.description.trim().split("\n")[0] : "";
 	const transport = typeof config.command === "string"
 		? [config.command, ...(Array.isArray(config.args) ? config.args.map(String) : [])].join(" ")
 		: typeof config.url === "string"
-			? config.url
+			? redactUrl(config.url)
 			: "";
 	const detail = transport ? `${transport}${description ? ` — ${description}` : ""}` : description || "(no description)";
 	return `${entry.name}: ${detail}`;
@@ -368,6 +380,8 @@ export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[])
 	}
 	const text = lines.join("\n");
 	const excerpt = tailExcerpt(Buffer.from(text, "utf8"), OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES);
+	if (excerpt.truncated)
+		excerpt.text += `\n\n[Catalog search output truncated to the last ${OUTPUT_MAX_BYTES / 1024}KB / ${OUTPUT_MAX_LINES} lines.]`;
 	return { text: excerpt.text, isError: false };
 }
 

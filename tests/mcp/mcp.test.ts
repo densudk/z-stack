@@ -115,6 +115,48 @@ test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	assert.deepEqual(serverHelp, { kind: "server-help", server: "files" });
 });
 
+test("single-token mcp paths that are not catalog calls run as shell commands", () => {
+	const root = "/agent/mcp";
+	// Regression: `mcp/server.py`, `./mcp/run.sh` and `<root>/run.sh` were claimed by
+	// the bridge and errored instead of running as shell commands.
+	assert.equal(parseBridgeCommand("mcp/server.py", root), undefined);
+	assert.equal(parseBridgeCommand("./mcp/run.sh", root), undefined);
+	assert.equal(parseBridgeCommand(`${root}/run.sh`, root), undefined);
+	assert.equal(parseBridgeCommand("mcp/notes.txt", root), undefined);
+	// Real catalog shapes keep working.
+	assert.deepEqual(parseBridgeCommand("mcp/files --help", root), { kind: "server-help", server: "files" });
+	assert.deepEqual(parseBridgeCommand("mcp/search", root), { kind: "search", terms: [] });
+	// Multi-token catalog-shaped calls still error clearly.
+	assert.equal(parseBridgeCommand("mcp/files/resources/readme", root)?.kind, "unsupported");
+	assert.equal(parseBridgeCommand("mcp/foo.bar baz", root)?.kind, "unsupported");
+});
+
+test("describeEntry redacts URL query and fragment", () => {
+	const withSecret = {
+		name: "http-srv",
+		config: { url: "https://example.com/mcp?token=secret123#section", description: "Demo" },
+		source: "test",
+	};
+	const line = describeEntry(withSecret);
+	assert.ok(!line.includes("secret123"), "query tokens are redacted");
+	assert.ok(!line.includes("#section"), "fragments are redacted");
+	assert.match(line, /http-srv: https:\/\/example\.com\/mcp — Demo/);
+	const plain = { name: "plain", config: { url: "https://example.com/mcp", description: "Demo" }, source: "test" };
+	assert.match(describeEntry(plain), /plain: https:\/\/example\.com\/mcp — Demo/);
+});
+
+test("search output says when it was truncated", () => {
+	const entries: Record<string, unknown> = {};
+	for (let i = 0; i < 4000; i++)
+		entries[`server-${String(i).padStart(4, "0")}`] = { command: "node", args: [`s${i}.js`], description: "x".repeat(200) };
+	const catalog = makeCatalog(entries, true);
+	const result = formatCatalogSearch(catalog, []);
+	assert.match(result.text, /truncated to the last 25KB \/ 2000 lines/, "the truncation is stated");
+	assert.ok(!result.text.includes("server-0000:"), "early entries are cut");
+	assert.ok(result.text.includes("server-3999:"), "late entries survive the tail window");
+	rmSync(catalog.root, { recursive: true, force: true });
+});
+
 test("bridge rejects unsupported shapes with clear messages", () => {
 	const root = "/agent/mcp";
 	const resources = parseBridgeCommand("mcp/files/resources/readme", root);

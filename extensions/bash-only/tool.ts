@@ -51,6 +51,10 @@ export interface BashOnlyToolOptions {
 	/** Catalog root for MCPFS-style invocations. */
 	mcpRoot: string;
 	getJobs: () => JobManager | undefined;
+	/** The catalog snapshot registered at session start; undefined before session_start.
+	 * The bridge describes and lists only this snapshot, so catalog-file changes made
+	 * mid-session do not drift what the bridge advertises or reaches. */
+	getCatalog: () => ReturnType<typeof loadCatalog> | undefined;
 }
 
 const bashOnlySchema = Type.Object({
@@ -81,10 +85,12 @@ function unknownJobResult(jobId: string): ToolResult {
 	return invalidResult(`Unknown job: ${jobId}. Job ids are session-scoped and not durable across Pi restarts.`);
 }
 
-/** Apply the shared output cap to model-facing text, with a pointer to the full logs. */
-function capOutput(text: string, stdoutLog?: string, stderrLog?: string): { text: string; truncated: boolean } {
+/** Apply the shared output cap to model-facing text, with a pointer to the full logs.
+ * `overflow` marks text the job manager already tail-truncated (inline handoff overflow);
+ * the result must still report truncation and point at the full logs. */
+function capOutput(text: string, stdoutLog?: string, stderrLog?: string, overflow = false): { text: string; truncated: boolean } {
 	const excerpt = tailExcerpt(Buffer.from(text, "utf8"), OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES);
-	if (!excerpt.truncated)
+	if (!excerpt.truncated && !overflow)
 		return { text, truncated: false };
 	const note = `[Output truncated to the last ${OUTPUT_MAX_BYTES / 1024}KB / ${OUTPUT_MAX_LINES} lines.]`;
 	const logs = stdoutLog ? ` Full output: ${stdoutLog}${stderrLog ? ` and ${stderrLog}` : ""}` : "";
@@ -151,7 +157,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		const result = await jobs.run({ command, cwd: ctx.cwd, deadlineSeconds, signal });
 		const view = result.view;
 		if (result.aborted) {
-			const capped = capOutput(result.output.text || "", view.stdoutLog, view.stderrLog);
+			const capped = capOutput(result.output.text || "", view.stdoutLog, view.stderrLog, result.output.truncated);
 			return textResult(appendStatus(capped.text, "Command aborted"), {
 				kind: "run", mode: "inline", exitCode: view.exitCode, cancelled: true, truncated: capped.truncated,
 				stdoutLog: view.stdoutLog, stderrLog: view.stderrLog,
@@ -175,7 +181,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		// Inline terminal result, in the built-in's shape.
 		if (view.error)
 			return invalidResult(view.error, { kind: "run", mode: "inline", error: view.error });
-		const capped = capOutput(result.output.text || "(no output)", view.stdoutLog, view.stderrLog);
+		const capped = capOutput(result.output.text || "(no output)", view.stdoutLog, view.stderrLog, result.output.truncated);
 		const details: BashOnlyDetails = {
 			kind: "run", mode: "inline", exitCode: view.exitCode, timedOut: view.timedOut,
 			cancelled: view.cancelRequested, truncated: capped.truncated,
@@ -293,13 +299,14 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		const tools = pi.getAllTools()
 			.filter((tool) => tool.name.startsWith(prefix))
 			.map((tool) => ({ name: tool.name.slice(prefix.length), description: tool.description }));
-		const catalog = loadCatalog(mcpRoot);
-		const entry = catalog.entries.find((candidate) => candidate.name === server);
+		const entry = options.getCatalog()?.entries.find((candidate) => candidate.name === server);
 		const lines: string[] = [];
 		if (entry)
 			lines.push(describeEntry(entry));
+		else if (tools.length > 0)
+			lines.push(`Server "${server}" is registered for this session; its catalog entry is not in the session snapshot (catalog changes require /reload).`);
 		else
-			lines.push(`Server "${server}" is not in the catalog under ${mcpRoot}.`);
+			lines.push(`Server "${server}" is not registered for this session. Servers are registered at session start; catalog changes require /reload.`);
 		if (tools.length > 0) {
 			lines.push("", `Tools of ${server}:`);
 			for (const tool of tools) {
@@ -333,7 +340,9 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		if (invocation.kind === "unsupported")
 			return invalidResult(invocation.message);
 		if (invocation.kind === "search") {
-			const catalog = loadCatalog(mcpRoot);
+			const catalog = options.getCatalog();
+			if (!catalog)
+				return invalidResult("The MCP catalog is not ready for this session yet; retry.");
 			const { text } = formatCatalogSearch(catalog, invocation.terms);
 			return textResult(text, { kind: "mcp", server: "", query: invocation.terms.join(" ") });
 		}
@@ -371,6 +380,8 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 				return invalidResult(`Provide exactly one of \`command\` or \`job\`, not ${hasCommand && hasJob ? "both" : "neither"}.`);
 			if (hasJob)
 				return jobOp(params.job!, signal);
+			if (!params.command!.trim())
+				return invalidResult("Command is empty; provide a shell command to run.");
 			const invocation = parseBridgeCommand(params.command!, mcpRoot);
 			if (invocation)
 				return bridge(invocation, signal, ctx);
