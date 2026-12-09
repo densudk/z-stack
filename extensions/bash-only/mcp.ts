@@ -332,19 +332,35 @@ function sanitize(value: string): string {
 	return value.replace(/[^A-Za-z0-9_]/g, "_");
 }
 
-/** Strip query and fragment from a URL so tokens in it never reach the prompt or search output. */
-function redactUrl(url: string): string {
-	return url.replace(/[?#].*$/, "");
+/** Origin (protocol//host[:port]) of a URL for catalog summaries; undefined when the
+ * URL does not parse, so callers print a neutral placeholder instead. */
+function originOf(url: string): string | undefined {
+	try {
+		const parsed = new URL(url);
+		return `${parsed.protocol}//${parsed.host}`;
+	}
+	catch {
+		return undefined;
+	}
 }
 
-/** One-line summary of a catalog entry for search/help output. */
+/** Last path segment of a command, for catalog summaries: the arguments never print. */
+function commandBasename(command: string): string {
+	const afterSeparator = command.slice(Math.max(command.lastIndexOf("/"), command.lastIndexOf("\\")) + 1);
+	return afterSeparator || command;
+}
+
+/** One-line summary of a catalog entry for search/help output. Transport details that can
+ * carry credentials never reach the prompt or search output: URL entries print only their
+ * origin (no userinfo, path, query, or fragment; "(remote)" when the URL does not parse),
+ * and stdio entries print only the basename of the command (never its args). */
 export function describeEntry(entry: CatalogEntry): string {
 	const config = entry.config;
 	const description = typeof config.description === "string" ? config.description.trim().split("\n")[0] : "";
 	const transport = typeof config.command === "string"
-		? [config.command, ...(Array.isArray(config.args) ? config.args.map(String) : [])].join(" ")
+		? commandBasename(config.command)
 		: typeof config.url === "string"
-			? redactUrl(config.url)
+			? originOf(config.url) ?? "(remote)"
 			: "";
 	const detail = transport ? `${transport}${description ? ` — ${description}` : ""}` : description || "(no description)";
 	return `${entry.name}: ${detail}`;
@@ -381,6 +397,37 @@ export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[])
 	if (excerpt.truncated)
 		excerpt.text += `\n\n[Catalog search output truncated to the last ${OUTPUT_MAX_BYTES / 1024}KB / ${OUTPUT_MAX_LINES} lines.]`;
 	return { text: excerpt.text, isError: false };
+}
+
+/** The prompt section pointing the model at the catalog. Pure presentation of a
+ * catalog snapshot; kept here so the deterministic tests can exercise it. */
+export function catalogSection(mcpRoot: string, catalog: CatalogLoadResult): string {
+	const lines = [
+		`MCP servers for this session are cataloged under ${mcpRoot} (one JSON entry per server under servers/, mcpServers-shaped; a single servers.json also works).`,
+		`They are loaded natively by Pi — no mount, no preloaded schemas. Servers are registered at session start; catalog changes (adding or removing entries) take effect after /reload, so this session keeps what it started with.`,
+		``,
+		`From bash:`,
+		`- mcp/search [terms] — list or search the local catalog snapshot`,
+		`- mcp/<server>/tools/<tool> --help — show a tool; mcp/<server> --help lists a server's tools`,
+		`- mcp/<server>/tools/<tool> --name value — invoke a tool (or --name=value, or one single-quoted JSON object; add --pretty for JSON output)`,
+		``,
+		`Results are bounded to 25KB. A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
+	];
+	if (catalog.entries.length > 0) {
+		lines.push(``, `Catalog:`);
+		lines.push(...catalog.entries.map((entry) => `- ${describeEntry(entry)}`));
+	}
+	else if (!catalog.rootExists) {
+		lines.push(``, `The catalog root does not exist yet. Create ${mcpRoot}/servers/<name>.json entries (mcpServers shape: command/args/env/cwd for stdio, url/headers for HTTP, plus description) to add servers.`);
+	}
+	else {
+		lines.push(``, `No catalog servers found under ${mcpRoot}/servers yet.`);
+	}
+	if (catalog.errors.length > 0) {
+		lines.push(``, `Catalog problems:`);
+		lines.push(...catalog.errors.slice(0, 20).map((error) => `- ${error}`));
+	}
+	return lines.join("\n");
 }
 
 /** Minimal shape of a tool result the bridge formats. */

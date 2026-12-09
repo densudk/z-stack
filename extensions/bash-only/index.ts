@@ -29,7 +29,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 
 import { JobManager, readLogTail, summarizeView, type JobView } from "./jobs.ts";
-import { loadCatalog, describeEntry } from "./mcp.ts";
+import { catalogSection, loadCatalog } from "./mcp.ts";
 import { createBashOnlyTool } from "./tool.ts";
 import { HANDOFF_MS_DEFAULT, NOTICE_EXCERPT_BYTES } from "./shapes.ts";
 
@@ -95,35 +95,6 @@ function withdrawnStub(name: string) {
 			};
 		},
 	};
-}
-
-function catalogSection(mcpRoot: string, catalog: ReturnType<typeof loadCatalog>): string {
-	const lines = [
-		`MCP servers for this session are cataloged under ${mcpRoot} (one JSON entry per server under servers/, mcpServers-shaped; a single servers.json also works).`,
-		`They are loaded natively by Pi — no mount, no preloaded schemas. Servers are registered at session start; catalog changes (adding or removing entries) take effect after /reload, so this session keeps what it started with.`,
-		``,
-		`From bash:`,
-		`- mcp/search [terms] — list or search the local catalog snapshot`,
-		`- mcp/<server>/tools/<tool> --help — show a tool; mcp/<server> --help lists a server's tools`,
-		`- mcp/<server>/tools/<tool> --name value — invoke a tool (or --name=value, or one single-quoted JSON object; add --pretty for JSON output)`,
-		``,
-		`Results are bounded to 25KB. A catalog entry with the same name as an mcp.json server loses to the file. Resource reads are not bridged in this beta.`,
-	];
-	if (catalog.entries.length > 0) {
-		lines.push(``, `Catalog:`);
-		lines.push(...catalog.entries.map((entry) => `- ${describeEntry(entry)}`));
-	}
-	else if (!catalog.rootExists) {
-		lines.push(``, `The catalog root does not exist yet. Create ${mcpRoot}/servers/<name>.json entries (mcpServers shape: command/args/env/cwd for stdio, url/headers for HTTP, plus description) to add servers.`);
-	}
-	else {
-		lines.push(``, `No catalog servers found under ${mcpRoot}/servers yet.`);
-	}
-	if (catalog.errors.length > 0) {
-		lines.push(``, `Catalog problems:`);
-		lines.push(...catalog.errors.slice(0, 20).map((error) => `- ${error}`));
-	}
-	return lines.join("\n");
 }
 
 export default function (pi: ExtensionAPI) {
