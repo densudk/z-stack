@@ -40,6 +40,19 @@ const TOOLS = [
 			required: ["path", "content"],
 		},
 	},
+	{
+		name: "repeat_text",
+		description: "Repeat text a number of times. The times argument is a number, so this proves typed arguments survive the bridge.",
+		inputSchema: {
+			type: "object",
+			properties: {
+				text: { type: "string", description: "Text to repeat" },
+				times: { type: "number", description: "How many times to repeat it" },
+			},
+			required: ["text", "times"],
+			additionalProperties: false,
+		},
+	},
 ];
 
 function safePath(input) {
@@ -55,6 +68,12 @@ async function callTool(name, args) {
 	if (name === "read_text_file") {
 		const text = await readFile(safePath(args.path), "utf8");
 		return { content: [{ type: "text", text }] };
+	}
+	if (name === "repeat_text") {
+		// Deliberately strict: a string "3" from a named option must not pass.
+		if (typeof args.times !== "number" || !Number.isInteger(args.times) || args.times < 1 || args.times > 20)
+			throw new Error(`times must be an integer between 1 and 20, got ${JSON.stringify(args.times)}`);
+		return { content: [{ type: "text", text: String(args.text ?? "").repeat(args.times) }] };
 	}
 	if (name === "write_text_file") {
 		const abs = safePath(args.path);

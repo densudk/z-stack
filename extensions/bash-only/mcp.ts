@@ -18,6 +18,30 @@ import { OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES, tailExcerpt } from "./shapes.ts";
 
 const SERVER_NAME_PATTERN = /^[A-Za-z0-9_-]+$/;
 
+/**
+ * A token that begins shell syntax. The bridge parses invocations itself instead of
+ * running a shell, so pipes, redirects, and chaining cannot be honored; the model is
+ * told that plainly rather than being sent at JSON quoting.
+ */
+/** Any unquoted shell operator character: `|`, `&`, `>`, `<`, `;`. */
+const SHELL_OPERATOR_CHAR = /[|&><;]/;
+
+/**
+ * The model-written part of the first token, with the recognized invocation path removed,
+ * so a catalog root containing shell characters is not mistaken for shell syntax.
+ */
+function stripInvocationPath(value: string, mcpRoot: string): string {
+	if (mcpRoot && value.startsWith(mcpRoot))
+		return value.slice(mcpRoot.length);
+	const slash = value.indexOf("/");
+	return slash === -1 ? value : value.slice(slash + 1);
+}
+
+const NOT_A_SHELL =
+	"The MCP bridge is not a shell: it does not run pipes, redirects, or && chaining. " +
+	"Call the invocation on its own (mcp/<server>/tools/<tool> --name value). " +
+	"Output is already capped at 25KB; add --pretty for JSON.";
+
 export interface CatalogEntry {
 	name: string;
 	/** mcpServers entry shape: command/args/env/cwd for stdio, url/headers for HTTP. */
@@ -165,24 +189,37 @@ export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvo
 	const trimmed = command.trim();
 	if (!trimmed)
 		return undefined;
-	const tokens = tokenize(trimmed);
+	const { tokens, unterminated } = tokenize(trimmed);
 	if (tokens.length === 0)
 		return undefined;
-	const first = tokens[0];
+	const first = tokens[0].value;
+	const argumentValues = tokens.slice(1).map((token) => token.value);
 	let rest: string[];
 	if (first === "mcp" || first === "mcp/" || first === "./mcp" || first === "./mcp/") {
-		rest = tokens.slice(1);
+		rest = argumentValues;
 	}
 	else if (first.startsWith("mcp/") || first.startsWith("./mcp/")) {
 		const path = first.startsWith("./") ? first.slice(2) : first;
-		rest = [...path.split("/").slice(1), ...tokens.slice(1)];
+		rest = [...path.split("/").slice(1), ...argumentValues];
 	}
 	else if (first.startsWith("/") && mcpRoot && (first === mcpRoot || first.startsWith(`${mcpRoot}/`))) {
-		rest = [...first.slice(mcpRoot.length + 1).split("/").filter(Boolean), ...tokens.slice(1)];
+		rest = [...first.slice(mcpRoot.length + 1).split("/").filter(Boolean), ...argumentValues];
 	}
 	else {
 		return undefined;
 	}
+
+	if (unterminated)
+		return { kind: "unsupported", message: "Unterminated quote in this MCP bridge invocation. Close it, or pass the value as a named option with the quote closed: mcp/<server>/tools/<tool> --name 'value'." };
+
+	// Operators are only meaningful in unquoted tokens: `--query 'a | b'` is a value. They may be
+	// attached to a word rather than standing alone, so `mcp/search|head` and `--path=x>out` count.
+	const operator = tokens.find((token, index) => {
+		const value = index === 0 ? stripInvocationPath(token.plain, mcpRoot) : token.plain;
+		return SHELL_OPERATOR_CHAR.test(value);
+	});
+	if (operator)
+		return { kind: "unsupported", message: `${NOT_A_SHELL} Found "${operator.value}".` };
 
 	if (rest.length === 0)
 		return { kind: "search", terms: [] };
@@ -260,16 +297,40 @@ function isValidArgName(name: string): boolean {
 	return name.length > 0 && /^[A-Za-z0-9_-]+$/.test(name);
 }
 
+/**
+ * One shell-ish token. `plain` holds only the characters that were neither quoted nor
+ * escaped, so `--path=x'q'>out` still exposes its unquoted `>` instead of hiding it.
+ */
+interface ShellToken {
+	value: string;
+	plain: string;
+}
+
 /** Split a command into shell-ish tokens (single/double quotes and backslash escapes). */
-function tokenize(command: string): string[] {
-	const tokens: string[] = [];
+interface TokenizeResult {
+	tokens: ShellToken[];
+	/** True when the command ends inside an open quote; the bridge cannot guess the intent. */
+	unterminated: boolean;
+}
+
+function tokenize(command: string): TokenizeResult {
+	const tokens: ShellToken[] = [];
 	let current = "";
+	let plain = "";
 	let started = false;
 	let quote: '"' | "'" | undefined;
 	let escaped = false;
+	const flush = () => {
+		if (!started)
+			return;
+		tokens.push({ value: current, plain });
+		current = "";
+		plain = "";
+		started = false;
+	};
 	for (const char of command) {
 		if (escaped) {
-			current += char;
+			current += char; // escaped: literal, never shell syntax
 			escaped = false;
 			continue;
 		}
@@ -294,23 +355,20 @@ function tokenize(command: string): string[] {
 			continue;
 		}
 		if (/\s/.test(char)) {
-			if (started) {
-				tokens.push(current);
-				current = "";
-				started = false;
-			}
+			flush();
 			continue;
 		}
 		current += char;
+		plain += char; // unquoted, unescaped: shell syntax applies here
 		started = true;
 	}
 	if (escaped)
 		current += "\\";
+	const unterminated = quote !== undefined;
 	if (quote)
-		current += quote; // unterminated quote: keep the character for a clear error later
-	if (started)
-		tokens.push(current);
-	return tokens;
+		current += quote; // kept for the message below; the invocation is rejected either way
+	flush();
+	return { tokens, unterminated };
 }
 
 /** `mcp__<server>__<tool>` with every non-alphanumeric character replaced by `_`. */
@@ -327,8 +385,8 @@ function sanitize(value: string): string {
 	return value.replace(/[^A-Za-z0-9_]/g, "_");
 }
 
-/** One-line summary of a catalog entry for search/help output. */
-export function describeEntry(entry: CatalogEntry): string {
+/** One-line summary of a catalog entry for search/help output. `toolCount` is the number of tools the live registry has for it. */
+export function describeEntry(entry: CatalogEntry, toolCount?: number): string {
 	const config = entry.config;
 	const description = typeof config.description === "string" ? config.description.trim().split("\n")[0] : "";
 	const transport = typeof config.command === "string"
@@ -337,11 +395,20 @@ export function describeEntry(entry: CatalogEntry): string {
 			? config.url
 			: "";
 	const detail = transport ? `${transport}${description ? ` — ${description}` : ""}` : description || "(no description)";
-	return `${entry.name}: ${detail}`;
+	// The catalog is static files; the registry is live. Say which one you are looking at.
+	const state = toolCount === undefined
+		? ""
+		: toolCount > 0
+			? ` — ${toolCount} tools connected`
+			: " — no tools registered (still connecting, or disconnected)";
+	return `${entry.name}: ${detail}${state}`;
 }
 
+/** Registered-tool count per catalog server name, for marking listed vs callable. */
+export type Liveness = Record<string, number>;
+
 /** Format catalog search results (local snapshot; no MCP request). Bounded. */
-export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[]): { text: string; isError: boolean } {
+export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[], liveness?: Liveness): { text: string; isError: boolean } {
 	const lines: string[] = [];
 	const needle = terms.join(" ").trim().toLowerCase();
 	const matched = needle
@@ -355,7 +422,8 @@ export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[])
 			: `No catalog servers found under ${catalog.root}.`);
 	}
 	else {
-		lines.push(...matched.map(describeEntry));
+		// Arrow, not describeEntry directly: map would pass the index as toolCount.
+		lines.push(...matched.map((entry) => describeEntry(entry, liveness?.[entry.name])));
 	}
 	if (catalog.errors.length > 0) {
 		lines.push("");
@@ -369,6 +437,100 @@ export function formatCatalogSearch(catalog: CatalogLoadResult, terms: string[])
 	const text = lines.join("\n");
 	const excerpt = tailExcerpt(Buffer.from(text, "utf8"), OUTPUT_MAX_BYTES, OUTPUT_MAX_LINES);
 	return { text: excerpt.text, isError: false };
+}
+
+/** Levenshtein distance; substring matching misses transpositions like "tims" for "times". */
+function editDistance(a: string, b: string): number {
+	let previous = Array.from({ length: b.length + 1 }, (_unused, index) => index);
+	for (let i = 1; i <= a.length; i++) {
+		const current = [i];
+		for (let j = 1; j <= b.length; j++) {
+			current[j] = Math.min(
+				previous[j] + 1,
+				current[j - 1] + 1,
+				previous[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1),
+			);
+		}
+		previous = current;
+	}
+	return previous[b.length];
+}
+
+/** Closest known option name within two edits, for a "did you mean" hint. */
+function suggestOption(names: string[], name: string): string | undefined {
+	const needle = name.toLowerCase();
+	let best: string | undefined;
+	let bestDistance = Infinity;
+	for (const candidate of names) {
+		const distance = editDistance(needle, candidate.toLowerCase());
+		if (distance < bestDistance) {
+			bestDistance = distance;
+			best = candidate;
+		}
+	}
+	return bestDistance <= 2 ? best : undefined;
+}
+
+/**
+ * Merge the invocation's arguments and coerce them against a tool's input schema.
+ *
+ * Named options arrive as strings, so `--numResults 2` would otherwise send "2" into a
+ * `type: "number"` field. Values from the JSON positional are already typed and pass
+ * through untouched. Pure: no Pi imports, so tests exercise it directly.
+ */
+export function coerceToolArgs(
+	args: Record<string, string>,
+	json: Record<string, unknown> | undefined,
+	schema: unknown,
+): { args?: Record<string, unknown>; error?: string } {
+	const merged: Record<string, unknown> = { ...(json ?? {}), ...args };
+	const schemaObject = isPlainObject(schema) ? (schema as Record<string, unknown>) : undefined;
+	const properties = schemaObject && isPlainObject(schemaObject.properties) ? (schemaObject.properties as Record<string, unknown>) : undefined;
+	const names = properties ? Object.keys(properties) : [];
+	const closed = schemaObject?.additionalProperties === false;
+
+	for (const name of Object.keys(merged)) {
+		if (closed && !names.includes(name)) {
+			const suggestion = suggestOption(names, name);
+			const known = names.length > 0 ? ` Known options: ${names.join(", ")}` : " This tool takes no options.";
+			return { error: `Unknown option "--${name}" for this tool.${known}${suggestion ? ` (did you mean --${suggestion}?)` : ""}` };
+		}
+	}
+
+	const coerced: Record<string, unknown> = {};
+	for (const [name, value] of Object.entries(merged)) {
+		const declared = properties && isPlainObject(properties[name]) ? (properties[name] as Record<string, unknown>).type : undefined;
+		if (typeof value !== "string") {
+			// JSON positional values are already typed; still honor the declared type.
+			if (declared === "integer" && !Number.isInteger(value))
+				return { error: `Option "${name}" must be an integer, got ${JSON.stringify(value)}` };
+			coerced[name] = value;
+			continue;
+		}
+		if (declared === "number" || declared === "integer") {
+			// Number("") and Number(" ") are 0, so an empty value must not become zero.
+			if (value.trim() === "")
+				return { error: `Option "--${name}" must be a number, got an empty value` };
+			const parsed = Number(value);
+			if (!Number.isFinite(parsed))
+				return { error: `Option "--${name}" must be a number, got "${value}"` };
+			if (declared === "integer" && !Number.isInteger(parsed))
+				return { error: `Option "--${name}" must be an integer, got "${value}"` };
+			coerced[name] = parsed;
+			continue;
+		}
+		if (declared === "boolean") {
+			if (value !== "true" && value !== "false")
+				return { error: `Option "--${name}" must be true or false, got "${value}"` };
+			coerced[name] = value === "true";
+			continue;
+		}
+		if (declared === "object" || declared === "array") {
+			return { error: `Option "--${name}" needs a JSON value; pass it in the JSON positional object instead (mcp/<server>/tools/<tool> '{"${name}": [...]}')` };
+		}
+		coerced[name] = value;
+	}
+	return { args: coerced };
 }
 
 /** Minimal shape of a tool result the bridge formats. */
