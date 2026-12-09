@@ -54,7 +54,7 @@ export interface BashOnlyToolOptions {
 
 const bashOnlySchema = Type.Object({
 	command: Type.Optional(Type.String({
-		description: "Shell command to execute. Commands finishing within about a second return inline; longer commands return a job id while the same process keeps running. MCP catalog invocations (mcp/...) bridge to native MCP tools.",
+		description: "Shell command to execute. Commands finishing within about three seconds return inline; longer commands return a job id while the same process keeps running. MCP catalog invocations (mcp/...) bridge to native MCP tools.",
 	})),
 	timeout: Type.Optional(Type.Number({
 		description: `Execution deadline in seconds from start. Default ${DEFAULT_DEADLINE_SECONDS}, maximum ${MAX_DEADLINE_SECONDS}. The deadline is absolute and does not restart when a command detaches into a job.`,
@@ -313,8 +313,8 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 	return {
 		name: "bash",
 		label: "bash (z-stack beta)",
-		description: `Execute a shell command in the current working directory — the only tool in the z-stack bash-only beta. Commands finishing within about a second return stdout/stderr and exit status (output truncated to the last ${OUTPUT_MAX_LINES} lines or ${OUTPUT_MAX_BYTES / 1024}KB; full output stays in the job logs). Longer commands return promptly with status "running" and an opaque job id while the same process keeps running under an absolute execution deadline (default ${DEFAULT_DEADLINE_SECONDS}s from start; timeout in seconds overrides, maximum ${MAX_DEADLINE_SECONDS}s). On deadline the process group is stopped, partial output is kept, and the outcome is reported as timed_out. Use the same tool with job {id, op} where op is status, output (bounded incremental stdout/stderr via a byte cursor), watch (bounded wait, default 30s, maximum 120s), or cancel. Invocations under the MCP catalog root (mcp/search, mcp/<server>/tools/<tool> --help, mcp/<server>/tools/<tool> --name value) bridge to native MCP tools without exposing their schemas. Provide exactly one of command or job.`,
-		promptSnippet: "Execute shell commands; commands over ~1s return a job id to watch, check, or cancel",
+		description: `Execute a shell command in the current working directory — the only tool in the z-stack bash-only beta. Commands finishing within about three seconds return stdout/stderr and exit status (output truncated to the last ${OUTPUT_MAX_LINES} lines or ${OUTPUT_MAX_BYTES / 1024}KB; full output stays in the job logs). Longer commands return promptly with status "running" and an opaque job id while the same process keeps running under an absolute execution deadline (default ${DEFAULT_DEADLINE_SECONDS}s from start; timeout in seconds overrides, maximum ${MAX_DEADLINE_SECONDS}s). On deadline the process group is stopped, partial output is kept, and the outcome is reported as timed_out. Use the same tool with job {id, op} where op is status, output (bounded incremental stdout/stderr via a byte cursor), watch (bounded wait, default 30s, maximum 120s), or cancel. Invocations under the MCP catalog root (mcp/search, mcp/<server>/tools/<tool> --help, mcp/<server>/tools/<tool> --name value) bridge to native MCP tools without exposing their schemas. Provide exactly one of command or job.`,
+		promptSnippet: "Execute shell commands; commands over ~3s return a job id to watch, check, or cancel",
 		promptGuidelines: [
 			"Use bash for all shell and file work in this beta: inspect, edit, and verify files with shell commands — there are no separate read, edit, write, grep, find, or ls tools.",
 			"Use bash with a job operation when a command detaches: job status, job output (bounded incremental stdout/stderr with a byte cursor), job watch (bounded wait), job cancel. A job keeps running under an absolute deadline (default 60s from start; timeout overrides, max 3600s).",

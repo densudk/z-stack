@@ -16,7 +16,7 @@ export const STATUS_EXCERPT_BYTES = 8 * 1024;
 /** Excerpt bound for completion notices. */
 export const NOTICE_EXCERPT_BYTES = 2 * 1024;
 /** Handoff window: a command finishing within this returns inline instead of detaching. */
-export const HANDOFF_MS_DEFAULT = 1000;
+export const HANDOFF_MS_DEFAULT = 3000;
 /** Absolute execution deadline from start, in seconds, unless the model supplies `timeout`. */
 export const DEFAULT_DEADLINE_SECONDS = 60;
 /** Beta cap for model-supplied `timeout`, stricter than the built-in int32-ms cap. */
