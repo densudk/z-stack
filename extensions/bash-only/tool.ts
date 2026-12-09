@@ -11,6 +11,7 @@ import { Text, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 
 import { JobManager, readLogTail, summarizeView } from "./jobs.ts";
 import {
+	coerceToolArgs,
 	describeEntry,
 	formatBridgeResult,
 	formatCatalogSearch,
@@ -19,6 +20,7 @@ import {
 	mcpToolName,
 	parseBridgeCommand,
 	type BridgeInvocation,
+	type CatalogEntry,
 } from "./mcp.ts";
 import {
 	DEFAULT_DEADLINE_SECONDS,
@@ -288,6 +290,20 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		}
 	}
 
+	/** Registered-tool count per catalog server: the registry is live, the catalog is not. */
+	function connectedToolCounts(entries: CatalogEntry[]): Record<string, number> {
+		const names = pi.getAllTools().map((tool) => tool.name);
+		const counts: Record<string, number> = {};
+		for (const entry of entries) {
+			const prefix = mcpServerToolPrefix(entry.name);
+			counts[entry.name] = names.filter((name) => name.startsWith(prefix)).length;
+		}
+		return counts;
+	}
+
+	/** The bridge cannot tell "connecting" from "disconnected"; point at /mcp instead of guessing. */
+	const NOT_REGISTERED = "It may still be connecting, or its connection dropped. /mcp shows the connection state.";
+
 	function serverHelp(server: string): ToolResult {
 		const prefix = mcpServerToolPrefix(server);
 		const tools = pi.getAllTools()
@@ -309,7 +325,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 			lines.push("", `Invoke with: mcp/${server}/tools/<tool> --name value (add --pretty for JSON).`);
 		}
 		else {
-			lines.push("", `No tools are registered for "${server}" yet. The server may still be connecting; check mcp/search or retry after it connects.`);
+			lines.push("", `No tools are registered for "${server}" yet. ${NOT_REGISTERED}`);
 		}
 		return textResult(lines.join("\n"), { kind: "mcp", server });
 	}
@@ -319,7 +335,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		const registered = pi.getAllTools().find((candidate) => candidate.name === toolName);
 		const lines: string[] = [];
 		if (!registered) {
-			lines.push(`Tool "${toolName}" is not registered yet. The server may still be connecting; check mcp/search or retry after it connects.`);
+			lines.push(`Tool "${toolName}" is not registered. ${NOT_REGISTERED}`);
 			return textResult(lines.join("\n"), { kind: "mcp", server, tool });
 		}
 		const firstLine = registered.description?.trim().split("\n")[0] ?? "";
@@ -334,7 +350,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 			return invalidResult(invocation.message);
 		if (invocation.kind === "search") {
 			const catalog = loadCatalog(mcpRoot);
-			const { text } = formatCatalogSearch(catalog, invocation.terms);
+			const { text } = formatCatalogSearch(catalog, invocation.terms, connectedToolCounts(catalog.entries));
 			return textResult(text, { kind: "mcp", server: "", query: invocation.terms.join(" ") });
 		}
 		if (invocation.kind === "server-help")
@@ -344,7 +360,15 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		// Tool invocation through Pi's native MCP pipeline (tool_call/tool_result hooks,
 		// annotations, isError semantics, nested-call recording).
 		const toolName = mcpToolName(invocation.server, invocation.tool);
-		const args: Record<string, unknown> = { ...(invocation.json ?? {}), ...invocation.args };
+		let args: Record<string, unknown> = { ...(invocation.json ?? {}), ...invocation.args };
+		const registered = pi.getAllTools().find((candidate) => candidate.name === toolName);
+		if (registered) {
+			// Named options are strings; the schema says which ones need real numbers or booleans.
+			const coerced = coerceToolArgs(invocation.args, invocation.json, registered.parameters);
+			if (coerced.error)
+				return invalidResult(coerced.error);
+			args = coerced.args!;
+		}
 		const outcome = await ctx.executeTool(toolName, args, { signal });
 		const formatted = formatBridgeResult(outcome.result, outcome.isError, invocation.pretty);
 		return textResult(formatted.text, {
@@ -361,7 +385,7 @@ export function createBashOnlyTool(options: BashOnlyToolOptions) {
 		promptGuidelines: [
 			"Use bash for all shell and file work in this beta: inspect, edit, and verify files with shell commands — there are no separate read, edit, write, grep, find, or ls tools.",
 			"Use bash with a job operation when a command detaches: job status, job output (bounded incremental stdout/stderr with a byte cursor), job watch (bounded wait), job cancel. A job keeps running under an absolute deadline (default 60s from start; timeout overrides, max 3600s). Never sleep or block to wait for a job — a wait command detaches into another job; watch is the path, and while a long job runs, do other work or end your turn (a completion notice wakes you when it settles). Never read job log files (~/.pi/agent/sessions/**/zstack-jobs/*) directly — output is the path.",
-			"Use bash to reach MCP servers from the catalog under mcp/: search with `mcp/search`, read a tool with `mcp/<server>/tools/<tool> --help`, then invoke it like `mcp/<server>/tools/<tool> --name value`. No mount is required.",
+			"Use bash to reach MCP servers from the catalog under mcp/: search with `mcp/search`, read a tool with `mcp/<server>/tools/<tool> --help`, then invoke it like `mcp/<server>/tools/<tool> --name value`. No mount is required, but these invocations are parsed by the bridge, not by a shell: no pipes, redirects, or && chaining, and output is already bounded to 25KB.",
 		],
 		parameters: bashOnlySchema,
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {

@@ -116,6 +116,23 @@ export default function (pi: ExtensionAPI) {
 				results.push({ label: "mcp-help-mentions-tool", passed: /read_text_file/.test(help.text) && /Input schema|Invoke with/.test(help.text) && !/Validation failed/.test(help.text) });
 				const invoked = await call("mcp-tool-call", "bash", { command: `mcp/${MCP_SERVER}/tools/read_text_file --path hello.txt` });
 				results.push({ label: "mcp-tool-call-result", passed: !invoked.isError && /hello z-stack|probe/.test(invoked.text), text: invoked.text.slice(0, 300) });
+
+				// Typed arguments: the fixture rejects a non-number "times", so "hihihi" proves
+				// --times 3 arrived as the number 3 rather than the string "3".
+				const typed = await call("mcp-tool-typed-arg", "bash", { command: `mcp/${MCP_SERVER}/tools/repeat_text --text hi --times 3` });
+				results.push({ label: "mcp-tool-typed-arg", passed: !typed.isError && /hihihi/.test(typed.text), text: typed.text.slice(0, 200) });
+
+				// Shell syntax: rejected with a plain explanation on every bridge path.
+				const piped = await call("mcp-shell-operator", "bash", { command: `mcp/${MCP_SERVER}/tools/read_text_file --path hello.txt | head -1` });
+				results.push({ label: "mcp-shell-operator-rejected", passed: piped.isError && /not a shell/.test(piped.text) && !/not valid JSON/.test(piped.text), text: piped.text.slice(0, 200) });
+				const pipedSearch = await call("mcp-shell-operator-search", "bash", { command: "mcp/search | head -2" });
+				results.push({ label: "mcp-shell-operator-search-rejected", passed: pipedSearch.isError && /not a shell/.test(pipedSearch.text), text: pipedSearch.text.slice(0, 200) });
+				const pipedHelp = await call("mcp-shell-operator-help", "bash", { command: `mcp/${MCP_SERVER} --help | head -2` });
+				results.push({ label: "mcp-shell-operator-help-rejected", passed: pipedHelp.isError && /not a shell/.test(pipedHelp.text), text: pipedHelp.text.slice(0, 200) });
+
+				// Unknown option: closed schema rejects it and suggests the real name.
+				const typo = await call("mcp-unknown-option", "bash", { command: `mcp/${MCP_SERVER}/tools/repeat_text --text hi --tims 3` });
+				results.push({ label: "mcp-unknown-option-suggested", passed: typo.isError && /did you mean --times/.test(typo.text), text: typo.text.slice(0, 200) });
 			}
 
 			// Precedence: a colliding catalog entry must lose to the mcp.json server. The colliding
