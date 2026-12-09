@@ -81,12 +81,17 @@ function withdrawnStub(name: string) {
 		description: `Withdrawn by the z-stack bash-only beta. Use the bash tool instead.`,
 		parameters: Type.Object({}),
 		exposure: "hidden" as const,
-		// The built-in MCP extension warns "MCP tools ... cannot be called" when a
-		// catalog server exists and no registered tool declares reachesTools for
-		// codemode/tool_search. The bash bridge reaches MCP tools through bash, so
-		// mark the withdrawn tool_search as a reaching tool: hidden exposure means
-		// activation paths ignore it and the provider never sees it, so the withdrawal
-		// semantics are unchanged while the false warning stays quiet.
+		// The built-in MCP extension warns "MCP tools are only reachable from the
+		// codemode or tool_search tool, but neither is active; they cannot be called."
+		// (exact warning text, verified against Pi 1.8.0) when a catalog server exists
+		// and no registered tool declares reachesTools for codemode/tool_search: its
+		// heuristic is tools.some(tool => tool.name === "codemode" or "tool_search" &&
+		// tool.reachesTools) over the reachable set. If a Pi upgrade changes the
+		// heuristic or the text, this is where the false warning reappears. The bash
+		// bridge reaches MCP tools through bash, so mark the withdrawn tool_search as a
+		// reaching tool: hidden exposure means activation paths ignore it and the
+		// provider never sees it, so the withdrawal semantics are unchanged while the
+		// false warning stays quiet.
 		...(name === "tool_search" ? { reachesTools: () => "all" as const } : {}),
 		async execute() {
 			return {
