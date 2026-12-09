@@ -7,6 +7,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +35,35 @@ function makeManager(overrides: { handoffMs?: number; killGraceMs?: number; idle
 	return { manager, notices, jobRoot };
 }
 
+/**
+ * Whether a pid still refers to a live process. kill(pid, 0) succeeds for zombies,
+ * so that check alone over-reports liveness in containers whose pid 1 does not reap
+ * orphans (Docker without --init, some sandboxes): killed descendants stay as
+ * zombies and liveness assertions wait for a reaper that never comes. On Linux, read
+ * the process state from /proc — the state is the first character after the closing
+ * ")" of the command field — and treat state Z, or a missing entry, as not alive.
+ * Elsewhere, fall back to ps, and finally to kill(pid, 0).
+ */
 function pidAlive(pid: number): boolean {
+	if (process.platform === "linux") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			return stat[stat.lastIndexOf(")") + 2] !== "Z";
+		}
+		catch {
+			return false;
+		}
+	}
+	try {
+		const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+		if (!result.error) {
+			const state = (result.stdout ?? "").trim();
+			return state !== "" && !state.startsWith("Z");
+		}
+	}
+	catch {
+		// ps could not run; fall through to the signal probe.
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
