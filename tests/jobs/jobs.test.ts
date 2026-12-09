@@ -460,7 +460,7 @@ test("session shutdown kills every running group, marks them cancelled, idempote
 	assert.equal(notices.length, 0, "shutdown suppresses notices");
 });
 
-test("shutdown reaps a SIGTERM-ignoring descendant of a settled job", async () => {
+test("shutdown reaps a SIGTERM-ignoring descendant after the shell exits (shape A)", async () => {
 	// SC3: the shell exits, but a backgrounded descendant that ignores SIGTERM still
 	// holds the pipes. Regression: SIGKILL escalation only ran while the job was
 	// "running" and shutdownAll stopped waiting once targets were terminal, so the
@@ -481,6 +481,95 @@ test("shutdown reaps a SIGTERM-ignoring descendant of a settled job", async () =
 	}
 	finally {
 		rmSync(pidFile, { force: true });
+	}
+});
+
+// Shapes B, C, and D (finding 1): the shell dies on SIGTERM while a backgrounded
+// descendant ignores it and still holds the pipes. Regression: #settle cleared the
+// SIGKILL escalation timer before it fired (and left the handle set), so the
+// descendant survived cancel(), deadline kills, and shutdown-while-running. Shape A
+// (the shell exits before any kill) is the test above.
+const TERM_IGNORING_DESCENDANT = (pidFile: string) => `(trap '' TERM; exec sleep 60) & echo $! > ${pidFile}; wait`;
+
+test("shutdown reaps a SIGTERM-ignoring descendant after cancel (shape B)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3b-pid-${process.pid}.txt`);
+	const { manager } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, false, "the command outlives the handoff window");
+		const cancelled = await manager.cancel(result.view.jobId);
+		assert.equal(cancelled?.outcome, "cancelled");
+		await manager.shutdownAll();
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("shutdown reaps a SIGTERM-ignoring descendant after the deadline kill (shape C)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3c-pid-${process.pid}.txt`);
+	const { manager } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 1 });
+		assert.equal(result.inline, false, "the deadline (1s) is after the handoff window (300ms)");
+		const watched = await manager.watch(result.view.jobId, 3000);
+		assert.equal(watched?.outcome, "timed_out");
+		await manager.shutdownAll();
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("shutdown reaps a SIGTERM-ignoring descendant of a running job (shape D)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3d-pid-${process.pid}.txt`);
+	const { manager, notices } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, false, "the command outlives the handoff window");
+		await manager.shutdownAll();
+		assert.equal(manager.status(result.view.jobId)?.outcome, "cancelled");
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+		assert.equal(notices.length, 0, "shutdown suppresses notices");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("a normally exiting job leaves no pending timers after shutdownAll", async () => {
+	// Guard for the escalation fix: #settle deliberately leaves the SIGKILL timer armed
+	// so a SIGTERM-ignoring descendant is still reaped, but a job that exits normally
+	// never arms it and shutdownAll must leave nothing pending. Same setTimeout/
+	// clearTimeout tracking technique as the watch timer test.
+	const { manager } = makeManager({ handoffMs: 300 });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const live = new Set<ReturnType<typeof setTimeout>>();
+	try {
+		globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+			const timer = realSetTimeout(...args);
+			live.add(timer);
+			return timer;
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((timer?: ReturnType<typeof setTimeout>) => {
+			live.delete(timer);
+			return realClearTimeout(timer);
+		}) as typeof clearTimeout;
+		const result = await manager.run({ command: "echo done", cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, true);
+		assert.equal(result.view.outcome, "completed");
+		await manager.shutdownAll();
+		assert.equal(live.size, 0, "no pending timers after shutdownAll resolves");
+	}
+	finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
 	}
 });
 

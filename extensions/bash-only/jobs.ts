@@ -651,8 +651,9 @@ export class JobManager {
 			clearTimeout(job.handoffTimer);
 		if (job.deadlineTimer)
 			clearTimeout(job.deadlineTimer);
-		if (job.killTimer)
-			clearTimeout(job.killTimer);
+		// The SIGKILL escalation is deliberately left armed: a backgrounded
+		// descendant that ignores SIGTERM can still hold the pipes after the job
+		// settles. The timer fires once after the grace and clears itself.
 		if (job.idleTimer)
 			clearTimeout(job.idleTimer);
 		job.terminalAt = this.#now();
@@ -697,7 +698,10 @@ export class JobManager {
 				job.killTimer = undefined;
 				// Escalate even when the job already settled: a backgrounded descendant that
 				// ignores SIGTERM can still hold the pipes, and shutdownAll relies on this
-				// escalation to reap it. Killing a dead group is a no-op.
+				// escalation to reap it. #settle leaves this timer armed instead of cancelling
+				// it, so the escalation always fires once after the grace; the callback clears
+				// the handle, so nothing stays pending beyond it. Killing a dead group is a
+				// no-op.
 				job.shelling?.kill("SIGKILL");
 			}, this.#killGraceMs);
 		}
