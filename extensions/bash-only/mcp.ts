@@ -184,21 +184,19 @@ export function parseBridgeCommand(command: string, mcpRoot: string): BridgeInvo
 		return undefined;
 	}
 
-	// A single token after the root is a shell path unless it names a catalog
-	// operation or a server: `mcp/server.py`, `./mcp/run.sh` and
-	// `<mcpRoot>/run.sh` must fall through to bash instead of erroring as
-	// catalog calls. Multi-token paths stay catalog-shaped and keep erroring.
-	if (rest.length === 1 && rest[0] !== "search" && !SERVER_NAME_PATTERN.test(rest[0]))
-		return undefined;
-
 	if (rest.length === 0)
 		return { kind: "search", terms: [] };
+	// A path whose first token is neither a catalog operation ("search") nor a server
+	// name is not a catalog invocation, so it falls through to bash: `mcp/server.py`,
+	// `./mcp/run.sh`, `mcp/server.py --flag` and `<mcpRoot>/run.sh` all run as shell
+	// commands instead of erroring as catalog calls. Paths that do name a server stay
+	// catalog-shaped (including malformed ones, which keep erroring).
+	if (rest[0] !== "search" && !SERVER_NAME_PATTERN.test(rest[0]))
+		return undefined;
 	if (rest[0] === "search")
 		return { kind: "search", terms: rest.slice(1) };
 
 	const server = rest[0];
-	if (!SERVER_NAME_PATTERN.test(server))
-		return { kind: "unsupported", message: `Invalid server name "${server}" in the MCP catalog invocation` };
 	if (rest.length === 1 || rest[1] === "--help") {
 		// mcp/<server> --help lists the server's tools.
 		return { kind: "server-help", server };
@@ -334,12 +332,12 @@ function sanitize(value: string): string {
 	return value.replace(/[^A-Za-z0-9_]/g, "_");
 }
 
-/** One-line summary of a catalog entry for search/help output. */
 /** Strip query and fragment from a URL so tokens in it never reach the prompt or search output. */
 function redactUrl(url: string): string {
 	return url.replace(/[?#].*$/, "");
 }
 
+/** One-line summary of a catalog entry for search/help output. */
 export function describeEntry(entry: CatalogEntry): string {
 	const config = entry.config;
 	const description = typeof config.description === "string" ? config.description.trim().split("\n")[0] : "";

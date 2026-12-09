@@ -254,7 +254,12 @@ export default function (pi: ExtensionAPI) {
 		// Render from the session snapshot, never from disk: before_agent_start runs every
 		// turn, and a disk re-read would advertise catalog entries this session never
 		// registered (added mid-session) or still reach (removed mid-session).
-		const catalog = sessionCatalog!;
+		const catalog = sessionCatalog;
+		// session_start always precedes before_agent_start, but if it somehow has not run
+		// yet there is no snapshot to describe: leave the section unset rather than
+		// advertising a catalog this session never registered.
+		if (!catalog)
+			return;
 		sections[MCP_CATALOG_SECTION] = catalogSection(mcpRoot, catalog);
 		const serversSection = sections["mcp_servers"];
 		if (typeof serversSection === "string" && catalog.entries.length > 0)

@@ -75,8 +75,8 @@ export default function (pi: ExtensionAPI) {
 			await call("inline-success", "bash", { command: "echo probe-inline-ok" });
 			await call("nonzero-exit", "bash", { command: "exit 3" });
 
-			// SC7: a single-token mcp/... path that is not a catalog call runs as a shell command
-			// (the bridge only rejects catalog-shaped multi-token paths).
+			// SC7: an mcp/... path that is not a catalog call runs as a shell command
+			// (only paths naming a server or the "search" operation stay catalog-shaped).
 			const pyPath = await call("mcp-path-runs-as-shell", "bash", { command: "mcp/missing-server.py" });
 			results.push({ label: "mcp-path-runs-as-shell", passed: pyPath.isError && /No such file|command not found/.test(pyPath.text) && !/Invalid server name/.test(pyPath.text), text: pyPath.text.slice(0, 160) });
 			const blank = await call("blank-command", "bash", { command: "   " });

@@ -115,7 +115,7 @@ test("bridge recognizes mcp invocations and ignores ordinary commands", () => {
 	assert.deepEqual(serverHelp, { kind: "server-help", server: "files" });
 });
 
-test("single-token mcp paths that are not catalog calls run as shell commands", () => {
+test("mcp paths that are not catalog calls run as shell commands", () => {
 	const root = "/agent/mcp";
 	// Regression: `mcp/server.py`, `./mcp/run.sh` and `<root>/run.sh` were claimed by
 	// the bridge and errored instead of running as shell commands.
@@ -123,12 +123,15 @@ test("single-token mcp paths that are not catalog calls run as shell commands", 
 	assert.equal(parseBridgeCommand("./mcp/run.sh", root), undefined);
 	assert.equal(parseBridgeCommand(`${root}/run.sh`, root), undefined);
 	assert.equal(parseBridgeCommand("mcp/notes.txt", root), undefined);
+	// Any path whose first token is neither "search" nor a server name is not a catalog
+	// invocation, so multi-token paths fall through too.
+	assert.equal(parseBridgeCommand("mcp/server.py --flag", root), undefined);
+	assert.equal(parseBridgeCommand("mcp/foo.bar baz", root), undefined);
 	// Real catalog shapes keep working.
 	assert.deepEqual(parseBridgeCommand("mcp/files --help", root), { kind: "server-help", server: "files" });
 	assert.deepEqual(parseBridgeCommand("mcp/search", root), { kind: "search", terms: [] });
-	// Multi-token catalog-shaped calls still error clearly.
+	// Malformed calls that do name a server still error clearly.
 	assert.equal(parseBridgeCommand("mcp/files/resources/readme", root)?.kind, "unsupported");
-	assert.equal(parseBridgeCommand("mcp/foo.bar baz", root)?.kind, "unsupported");
 });
 
 test("describeEntry redacts URL query and fragment", () => {

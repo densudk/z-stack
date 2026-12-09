@@ -63,18 +63,28 @@ function liveConfig() {
 			providerInModels = false;
 		}
 	}
+	let authProviders = new Set();
+	if (hasAuth) {
+		try {
+			authProviders = new Set(Object.keys(JSON.parse(readFileSync(authFile, "utf8"))));
+		}
+		catch {
+			authProviders = new Set();
+		}
+	}
 	const envKey = `${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
 	const hasEnvKey = Boolean(process.env[envKey]);
-	// Usable when the provider is defined in models.json, its API key is in the environment,
-	// or auth.json exists for a non-default provider. Otherwise skip explicitly (SC6).
-	const usable = providerInModels || hasEnvKey || (hasAuth && provider !== DEFAULT_PROVIDER);
-	return { provider, model, authFile, modelsFile, hasAuth, providerInModels, envKey, hasEnvKey, usable };
+	// Usable when the provider is defined in models.json, its API key is in the
+	// environment, or auth.json holds credentials for that exact provider. Otherwise skip
+	// explicitly (SC6): a mistyped --provider skips cleanly instead of crashing mid-run.
+	const usable = providerInModels || hasEnvKey || authProviders.has(provider);
+	return { provider, model, authFile, modelsFile, hasAuth, providerInModels, authProviders, envKey, hasEnvKey, usable };
 }
 
 const config = liveConfig();
 if (!config.usable) {
 	console.log(`SKIP: live checks need a usable Pi provider; none is configured (provider "${config.provider}").`);
-	console.log(`  - ~/.pi/agent/auth.json: ${config.hasAuth ? "present" : "missing"}`);
+	console.log(`  - ~/.pi/agent/auth.json: ${config.hasAuth ? "present" : "missing"}${config.hasAuth ? ` (credentials for "${config.provider}": ${config.authProviders.has(config.provider) ? "yes" : "no"})` : ""}`);
 	console.log(`  - provider "${config.provider}" in ~/.pi/agent/models.json: ${config.providerInModels ? "yes" : "no"}`);
 	console.log(`  - ${config.envKey}: ${config.hasEnvKey ? "set" : "not set"}`);
 	console.log("Pass --provider/--model or set ZSTACK_LIVE_PROVIDER/ZSTACK_LIVE_MODEL, with credentials, to run the scenarios.");
@@ -85,6 +95,13 @@ const results = [];
 function check(scenario, name, passed, detail = "") {
 	results.push({ scenario, name, passed, detail });
 	console.log(`${passed ? "PASS" : "FAIL"}  [${scenario}] ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+// Notice scan: match the phrase against the whole record rather than one record shape,
+// so a check cannot pass vacuously if Pi delivers the notice in a different record form.
+const UNREACHABLE_WARNING = /MCP tools are only reachable|cannot be called/;
+function hasNotice(records, re) {
+	return records.some((r) => re.test(JSON.stringify(r)));
 }
 
 function scratchDir(label) {
@@ -310,8 +327,7 @@ let betaTools = null;
 	}
 	// SC5: with catalog servers registered, the built-in MCP extension must not warn that
 	// MCP tools "cannot be called" — the bridge reaches them through bash.
-	const unreachableD = session.records.filter((r) => r.type === "extension_ui_request" && r.method === "notify" && /MCP tools are only reachable|cannot be called/.test(r.message ?? ""));
-	check("D", "no false MCP-unreachable warning", unreachableD.length === 0, JSON.stringify(unreachableD.slice(0, 1)));
+	check("D", "no false MCP-unreachable warning", !hasNotice(session.records, UNREACHABLE_WARNING), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -324,8 +340,7 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const content = existsSync(notes) ? readFileSync(notes, "utf8") : null;
 	check("E", "beta workflow creates/appends/prints the file", content === "hello z-stack world", JSON.stringify(content));
 	check("E", "beta workflow used only bash", session.toolCalls >= 1, `tool calls: ${session.toolCalls}`);
-	const unreachableE = session.records.filter((r) => r.type === "extension_ui_request" && r.method === "notify" && /MCP tools are only reachable|cannot be called/.test(r.message ?? ""));
-	check("E", "no false MCP-unreachable warning", unreachableE.length === 0, JSON.stringify(unreachableE.slice(0, 1)));
+	check("E", "no false MCP-unreachable warning", !hasNotice(session.records, UNREACHABLE_WARNING), "");
 	console.log(`      beta workflow: elapsed ${session.elapsedMs}ms, tool calls ${session.toolCalls}, tokens in/out ${session.tokens.input}/${session.tokens.output}`);
 
 	const stockSession = await runSession({ agentDir: stock.agentDir, workDir: stock.workDir, prompt: workflowPrompt });
@@ -395,10 +410,9 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 		check("H", "prompt section omits the mid-session addition", !text.includes("- extra: node"), "");
 		check("H", "prompt section states the /reload contract", text.includes("/reload"), "");
 
-		const unreachableH = pi.records.filter((r) => r.type === "extension_ui_request" && r.method === "notify" && /MCP tools are only reachable|cannot be called/.test(r.message ?? ""));
-		check("H", "no false MCP-unreachable warning", unreachableH.length === 0, JSON.stringify(unreachableH.slice(0, 1)));
+		check("H", "no false MCP-unreachable warning", !hasNotice(pi.records, UNREACHABLE_WARNING), "");
 
-		const handoffNotices = pi.records.filter((r) => r.type === "extension_ui_request" && r.method === "notify" && /ZSTACK_HANDOFF_MS/.test(r.message ?? ""));
+		const handoffNotices = pi.records.filter((r) => /ZSTACK_HANDOFF_MS/.test(JSON.stringify(r)));
 		check("H", "invalid ZSTACK_HANDOFF_MS reported exactly once", handoffNotices.length === 1, `notices: ${handoffNotices.length}`);
 	}
 	finally {
