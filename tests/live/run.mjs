@@ -177,6 +177,13 @@ let betaTools = null;
 		const active = byLabel["active-after-reexposure-attempt"];
 		check("C", "re-exposure attempt cannot add hidden tools", active && JSON.stringify(JSON.parse(active.text)) === JSON.stringify(["bash"]), active?.text);
 	}
+	// Completion notice: the probe's detached job (sleep 2) is watched to completion inside
+	// the probe call, so its natural-terminal notice must be in the session exactly once
+	// (customType zstack-job). This is the check a fire-and-forget sendMessage bug would
+	// otherwise slip through.
+	const notices = session.records.filter((record) => record.type === "message_end" && record.message?.customType === "zstack-job");
+	check("C", "detached job completion notice delivered exactly once", notices.length === 1, `notices: ${notices.length}`);
+	check("C", "notice reports the completed outcome", notices.length === 1 && notices[0].message?.details?.outcome === "completed" && notices[0].message?.details?.op === "notice", JSON.stringify(notices[0]?.message?.details ?? null));
 }
 
 // ---------------------------------------------------------------------------

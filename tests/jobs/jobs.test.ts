@@ -153,6 +153,44 @@ test("incremental stdout and stderr reads advance cursors", async () => {
 	assert.equal(again?.hasMore, false);
 });
 
+test("output slices respect UTF-8 character boundaries and always advance the cursor", () => {
+	const { manager, jobRoot } = makeManager();
+	// A complete multi-byte character at the end of the slice stays intact and ends the log.
+	writeFileSync(join(jobRoot, "utf8.log"), "hello é");
+	const whole = readLogSlice(join(jobRoot, "utf8.log"), 0, OUTPUT_MAX_BYTES);
+	assert.equal(whole.text, "hello é");
+	assert.equal(whole.nextCursor, 8);
+	assert.equal(whole.hasMore, false);
+
+	// The 25KB cap cutting mid-character: the first chunk stops before the character,
+	// the next chunk completes it; no replacement text, no stalled cursor.
+	const cappedPath = join(jobRoot, "capped.log");
+	writeFileSync(cappedPath, "x".repeat(OUTPUT_MAX_BYTES - 1) + "é");
+	const first = readLogSlice(cappedPath, 0, OUTPUT_MAX_BYTES);
+	assert.doesNotMatch(first.text, /\uFFFD/);
+	assert.equal(first.nextCursor, OUTPUT_MAX_BYTES - 1);
+	assert.equal(first.hasMore, true);
+	const second = readLogSlice(cappedPath, first.nextCursor, OUTPUT_MAX_BYTES);
+	assert.equal(second.text, "é");
+	assert.equal(second.nextCursor, OUTPUT_MAX_BYTES + 1);
+	assert.equal(second.hasMore, false);
+
+	// A buffer consisting only of an incomplete character still advances the cursor
+	// (it decodes to replacement text) — polling can never stall.
+	writeFileSync(join(jobRoot, "lone.log"), Buffer.from([0xc3]));
+	const lone = readLogSlice(join(jobRoot, "lone.log"), 0, OUTPUT_MAX_BYTES);
+	assert.ok(lone.nextCursor > 0, "the cursor advances past an incomplete-character buffer");
+	assert.equal(lone.hasMore, false);
+
+	// A cursor landing mid-character (invalid use) also advances instead of looping.
+	writeFileSync(join(jobRoot, "mid.log"), "aéb");
+	const mid = readLogSlice(join(jobRoot, "mid.log"), 2, OUTPUT_MAX_BYTES);
+	assert.ok(mid.nextCursor > 2);
+	assert.equal(mid.hasMore, false);
+	assert.ok(manager);
+	rmSync(jobRoot, { recursive: true, force: true });
+});
+
 test("output slices are capped and respect byte cursors", () => {
 	const { manager, jobRoot } = makeManager();
 	const path = join(jobRoot, "slice.log");

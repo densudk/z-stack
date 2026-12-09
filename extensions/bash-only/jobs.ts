@@ -253,10 +253,21 @@ export function readLogSlice(path: string, fromByte: number, maxBytes: number): 
 	const remaining = size - from;
 	const take = Math.min(remaining, maxBytes);
 	const buffer = readRange(path, from, take);
-	// Back off continuation bytes so the chunk does not end inside a multi-byte character.
+	// Back off to a character boundary so the chunk does not end inside a multi-byte
+	// character — while guaranteeing the cursor always advances: a buffer consisting
+	// only of an incomplete character is kept as-is (it decodes to replacement text),
+	// so polling can never stall on a non-advancing cursor.
 	let end = buffer.length;
-	while (end > 0 && (buffer[end - 1] & 0xc0) === 0x80 && buffer.length - end < 3)
-		end -= 1;
+	let boundary = buffer.length - 1;
+	while (boundary >= 0 && (buffer[boundary] & 0xc0) === 0x80)
+		boundary -= 1;
+	if (boundary >= 0 && buffer[boundary] >= 0xc0) {
+		// A leading byte ends the slice: the character starting there is incomplete
+		// (its continuation bytes were excluded), unless it is the only thing in the buffer.
+		const charLength = buffer[boundary] >= 0xf0 ? 4 : buffer[boundary] >= 0xe0 ? 3 : 2;
+		if (boundary + charLength > buffer.length && boundary > 0)
+			end = boundary;
+	}
 	const text = buffer.subarray(0, end).toString("utf8");
 	return { text, nextCursor: from + end, size, hasMore: from + end < size };
 }

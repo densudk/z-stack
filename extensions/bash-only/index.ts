@@ -139,20 +139,27 @@ export default function (pi: ExtensionAPI) {
 			lines.push("", excerpt.text);
 		// One notice per job, shown once in the session; delivered at the next safe
 		// request boundary and stored without starting a turn when idle.
-		void pi.sendMessage(
-			{
-				customType: JOB_NOTICE_TYPE,
-				content: lines.join("\n"),
-				display: true,
-				details: {
-					kind: "job", op: "notice", jobId: view.jobId, outcome: view.outcome,
-					exitCode: view.exitCode, timedOut: view.timedOut, elapsedMs: view.elapsedMs,
+		// pi.sendMessage() is fire-and-forget (it returns void; the runtime reports
+		// delivery failures itself), so there is nothing to .catch() on its result.
+		// A synchronous throw (e.g. during teardown) must not corrupt job state; the
+		// terminal result stays readable via status.
+		try {
+			pi.sendMessage(
+				{
+					customType: JOB_NOTICE_TYPE,
+					content: lines.join("\n"),
+					display: true,
+					details: {
+						kind: "job", op: "notice", jobId: view.jobId, outcome: view.outcome,
+						exitCode: view.exitCode, timedOut: view.timedOut, elapsedMs: view.elapsedMs,
+					},
 				},
-			},
-			{ deliverAs: "steer", triggerTurn: false },
-		).catch(() => {
-			// A failed notice must not corrupt job state; the terminal result stays readable via status.
-		});
+				{ deliverAs: "steer", triggerTurn: false },
+			);
+		}
+		catch {
+			// The terminal result stays readable via status.
+		}
 	}
 
 	pi.on("session_start", async (_event, ctx) => {
