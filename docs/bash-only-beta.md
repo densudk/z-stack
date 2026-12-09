@@ -7,7 +7,7 @@ The z-stack package ships a Pi extension that gives the model **exactly one tool
 ## What the model sees
 
 - The provider declares only `bash`. The stock `bash` is replaced by the beta tool; `read`, `edit`, `write`, `grep`, `find`, `ls`, `powershell`, `codemode`, and `tool_search` are withdrawn (re-registered with `hidden` exposure), and the active set is forced to `["bash"]`. Hidden tools are ignored by `setActiveTools`, so `--tools`/`defaultTools` cannot re-expose them, and `tool_search` is gone, so there is no MCP activation path.
-- Prompt guidance is appended: use bash for inspect/edit/verify, use job operations when a command detaches, and reach MCP servers from the catalog under `mcp/`.
+- Prompt guidance is appended: use bash for inspect/edit/verify, use job operations when a command detaches, and reach MCP servers from the catalog under `mcp/`. It also states the waiting rules: never sleep or block to wait for a job (`watch` is the bounded wait), and never read job log files directly (`output` is the bounded incremental path).
 
 ## The `bash` tool
 
@@ -21,7 +21,8 @@ Schema: provide **exactly one** of `command` or `job`, plus an optional `timeout
   - `output` — bounded incremental stdout/stderr via a byte `cursor` (`stream`, `cursor`, capped at 25KB).
   - `watch` — bounded wait for a terminal outcome (`maxWaitSeconds`, default 30, maximum 120).
   - `cancel` — SIGTERM, then SIGKILL after a grace period.
-- Jobs are session-scoped; job ids are not durable across Pi restarts. A detached job that ends naturally (`completed`/`timed_out`) produces **one** completion notice; inline results, cancellations, and shutdown do not.
+- Results render in the TUI: a status line (outcome, exit code, timing) plus the command's output. Collapsed, the card shows a bounded tail of the last few visual lines with a hint naming the expand key; `app.tools.expand` (Ctrl+O by default) toggles the full retained output, like the built-in shell renderer. Output capped at 25 KB / 2000 lines keeps its truncation note naming the job logs holding the complete output. Rendering is presentation only — the model-facing result is unchanged.
+- Jobs are session-scoped; job ids are not durable across Pi restarts. A detached job that ends naturally (`completed`/`timed_out`) produces **one** completion notice, delivered as a steer: when the agent is idle it **starts a turn** (the agent is woken and can act on the result without polling); a job settling mid-stream is steered into the current turn as before. Inline results, cancellations, and shutdown do not produce notices.
 
 Shell resolution uses Pi's `getShellConfig()` (no hardcoded `/bin/bash` — NixOS has none). Child processes inherit the session's `PI_*` variables.
 

@@ -78,8 +78,9 @@ export default function (pi: ExtensionAPI) {
 			await call("withdrawn-codemode", "codemode", {});
 			await call("mutual-exclusion", "bash", { command: "true", job: { id: "j000000000000", op: "status" } });
 
-			// Detached job flow: handoff, status, watch, bounded output.
-			const detached = await call("detached-start", "bash", { command: "sleep 2; echo probe-detached-ok" });
+			// Detached job flow: handoff, status, watch, bounded output. The command must
+			// outlive the handoff window (3s default) so it actually detaches.
+			const detached = await call("detached-start", "bash", { command: "sleep 5; echo probe-detached-ok" });
 			const jobId = detached.text.match(/jobId: (j[0-9a-f]+)/)?.[1];
 			if (jobId) {
 				await call("job-status-running", "bash", { job: { id: jobId, op: "status" } });
@@ -98,6 +99,14 @@ export default function (pi: ExtensionAPI) {
 			// Active-set reinforcement: hidden tools cannot be re-exposed.
 			pi.setActiveTools(["bash", "read", "codemode"]);
 			results.push({ label: "active-after-reexposure-attempt", text: JSON.stringify(pi.getActiveTools()) });
+
+			// Wake check (Issue #6): start a detached job that settles only after this
+			// probe call returns and the model's turn ends, so the completion notice
+			// must be delivered while the agent is idle and start a turn.
+			if (process.env.ZSTACK_LIVE_WAKE === "1") {
+				const started = await call("wake-detached-start", "bash", { command: "sleep 25; echo wake-ok" });
+				results.push({ label: "wake-detached-started", passed: /jobId: j[0-9a-f]+/.test(started.text), text: started.text.slice(0, 200) });
+			}
 
 			// MCP bridge, when a catalog server is configured for this run.
 			if (MCP_SERVER) {
