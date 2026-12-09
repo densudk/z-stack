@@ -13,10 +13,18 @@
  *      mcp.json precedence; declarations still exactly ["bash"].
  *   E. Model workflow: create/append/verify a file using bash only (beta vs stock A/B).
  *   F. Disable path: the settings package filter disables the beta extension.
- *   G. Idle wake: a detached job settling while the agent is idle starts a turn (Issue #6).
- *   H. Invocation records: one persisted session entry per bash invocation, never in context.
+ *   G. Idle wake: a detached job settling while the agent is idle starts a turn.
+ *   H. Catalog drift (SC4): mid-session catalog add/remove changes neither the prompt
+ *      section nor what mcp/... can reach; the /reload contract is stated; an invalid
+ *      ZSTACK_HANDOFF_MS is reported exactly once (SC7); no false MCP-unreachable notice.
+ *   I. Invocation records: one persisted session entry per executed bash invocation,
+ *      never sent to the model.
  *
- * Usage: node tests/live/run.mjs [--keep]
+ * Usage: node tests/live/run.mjs [--keep] [--provider <name>] [--model <id>]
+ * Provider/model may also be set via ZSTACK_LIVE_PROVIDER / ZSTACK_LIVE_MODEL
+ * (defaults: strata / qwen4-35b-a3b-gsq-rco-iq3_xxs). Without ~/.pi/agent/auth.json
+ * and without a usable provider (models.json entry or API-key env var), the harness
+ * prints an explicit SKIP and exits 0 instead of crashing with ENOENT (SC6).
  * Exit code 0 = all checks passed.
  */
 
@@ -33,10 +41,69 @@ const fixtureServer = join(repo, "examples", "mcpfs", "fixture", "mcp-server.mjs
 const probeExt = join(repo, "tests", "live", "probe.ts");
 const keep = process.argv.includes("--keep");
 
+const DEFAULT_PROVIDER = "strata";
+const DEFAULT_MODEL = "qwen4-35b-a3b-gsq-rco-iq3_xxs";
+
+function flagValue(argv, name) {
+	const i = argv.indexOf(`--${name}`);
+	return i >= 0 && argv[i + 1] && !argv[i + 1].startsWith("--") ? argv[i + 1] : undefined;
+}
+
+function liveConfig() {
+	const argv = process.argv.slice(2);
+	const provider = flagValue(argv, "provider") ?? process.env.ZSTACK_LIVE_PROVIDER ?? DEFAULT_PROVIDER;
+	const model = flagValue(argv, "model") ?? process.env.ZSTACK_LIVE_MODEL ?? DEFAULT_MODEL;
+	const authFile = join(homedir(), ".pi", "agent", "auth.json");
+	const modelsFile = join(homedir(), ".pi", "agent", "models.json");
+	const hasAuth = existsSync(authFile);
+	let providerInModels = false;
+	if (existsSync(modelsFile)) {
+		try {
+			providerInModels = Object.keys(JSON.parse(readFileSync(modelsFile, "utf8")).providers ?? {}).includes(provider);
+		}
+		catch {
+			providerInModels = false;
+		}
+	}
+	let authProviders = new Set();
+	if (hasAuth) {
+		try {
+			authProviders = new Set(Object.keys(JSON.parse(readFileSync(authFile, "utf8"))));
+		}
+		catch {
+			authProviders = new Set();
+		}
+	}
+	const envKey = `${provider.toUpperCase().replace(/[^A-Z0-9]/g, "_")}_API_KEY`;
+	const hasEnvKey = Boolean(process.env[envKey]);
+	// Usable when the provider is defined in models.json, its API key is in the
+	// environment, or auth.json holds credentials for that exact provider. Otherwise skip
+	// explicitly (SC6): a mistyped --provider skips cleanly instead of crashing mid-run.
+	const usable = providerInModels || hasEnvKey || authProviders.has(provider);
+	return { provider, model, authFile, modelsFile, hasAuth, providerInModels, authProviders, envKey, hasEnvKey, usable };
+}
+
+const config = liveConfig();
+if (!config.usable) {
+	console.log(`SKIP: live checks need a usable Pi provider; none is configured (provider "${config.provider}").`);
+	console.log(`  - ~/.pi/agent/auth.json: ${config.hasAuth ? "present" : "missing"}${config.hasAuth ? ` (credentials for "${config.provider}": ${config.authProviders.has(config.provider) ? "yes" : "no"})` : ""}`);
+	console.log(`  - provider "${config.provider}" in ~/.pi/agent/models.json: ${config.providerInModels ? "yes" : "no"}`);
+	console.log(`  - ${config.envKey}: ${config.hasEnvKey ? "set" : "not set"}`);
+	console.log("Pass --provider/--model or set ZSTACK_LIVE_PROVIDER/ZSTACK_LIVE_MODEL, with credentials, to run the scenarios.");
+	process.exit(0);
+}
+
 const results = [];
 function check(scenario, name, passed, detail = "") {
 	results.push({ scenario, name, passed, detail });
 	console.log(`${passed ? "PASS" : "FAIL"}  [${scenario}] ${name}${detail ? ` — ${detail}` : ""}`);
+}
+
+// Notice scan: match the phrase against the whole record rather than one record shape,
+// so a check cannot pass vacuously if Pi delivers the notice in a different record form.
+const UNREACHABLE_WARNING = /MCP tools are only reachable|cannot be called/;
+function hasNotice(records, re) {
+	return records.some((r) => re.test(JSON.stringify(r)));
 }
 
 function scratchDir(label) {
@@ -49,11 +116,14 @@ function makeAgentDir(label, { installPackage }) {
 	const workDir = join(scratch, "work");
 	mkdirSync(agentDir, { recursive: true });
 	mkdirSync(workDir, { recursive: true });
-	copyFileSync(join(homedir(), ".pi", "agent", "auth.json"), join(agentDir, "auth.json"));
-	copyFileSync(join(homedir(), ".pi", "agent", "models.json"), join(agentDir, "models.json"));
+	// SC6: copy only what exists; a missing auth.json or models.json must not ENOENT.
+	if (existsSync(config.authFile))
+		copyFileSync(config.authFile, join(agentDir, "auth.json"));
+	if (existsSync(config.modelsFile))
+		copyFileSync(config.modelsFile, join(agentDir, "models.json"));
 	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({
-		defaultProvider: "strata",
-		defaultModel: "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+		defaultProvider: config.provider,
+		defaultModel: config.model,
 		defaultThinkingLevel: "medium",
 	}, null, 2));
 	if (installPackage)
@@ -141,6 +211,7 @@ let betaTools = null;
 	check("B", "provider sees exactly [bash]", JSON.stringify(betaTools) === JSON.stringify(["bash"]), JSON.stringify(betaTools));
 	const text = payloadText(session.payloadFile);
 	check("B", "system prompt has mcp_catalog section", text.includes("mcp_catalog"), "");
+	check("B", "catalog section states the /reload contract", text.includes("/reload"), "");
 	check("B", "system prompt has bash-only rule", text.includes("bash-only beta"), "");
 	// Issue #7: the steering directives must be in the tool description and the
 	// prompt guidelines, so the model is told never to sleep to wait for a job and
@@ -178,6 +249,8 @@ let betaTools = null;
 		expect("withdrawn-read", "withdrawn read is an error", (r) => r && r.isError);
 		expect("withdrawn-codemode", "withdrawn codemode is an error", (r) => r && r.isError);
 		expect("mutual-exclusion", "command+job mutual exclusion", (r) => r && r.isError && /exactly one|one of/.test(r.text));
+		expect("mcp-path-runs-as-shell", "single-token mcp path runs as a shell command", (r) => r && r.passed === true);
+		expect("blank-command-rejected", "blank command rejected", (r) => r && r.passed === true);
 		expect("detached-start", "detached start returns a job id", (r) => r && !r.isError && /jobId: j[0-9a-f]+/.test(r.text));
 		expect("job-status-running", "job status reports running", (r) => r && !r.isError && /running/.test(r.text));
 		expect("job-watch", "job watch reaches completed", (r) => r && !r.isError && /completed/.test(r.text));
@@ -260,6 +333,9 @@ let betaTools = null;
 	else {
 		check("D", "probe ran for bridge checks", false, "probe results file missing");
 	}
+	// SC5: with catalog servers registered, the built-in MCP extension must not warn that
+	// MCP tools "cannot be called" — the bridge reaches them through bash.
+	check("D", "no false MCP-unreachable warning", !hasNotice(session.records, UNREACHABLE_WARNING), "");
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +348,7 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const content = existsSync(notes) ? readFileSync(notes, "utf8") : null;
 	check("E", "beta workflow creates/appends/prints the file", content === "hello z-stack world", JSON.stringify(content));
 	check("E", "beta workflow used only bash", session.toolCalls >= 1, `tool calls: ${session.toolCalls}`);
+	check("E", "no false MCP-unreachable warning", !hasNotice(session.records, UNREACHABLE_WARNING), "");
 	console.log(`      beta workflow: elapsed ${session.elapsedMs}ms, tool calls ${session.toolCalls}, tokens in/out ${session.tokens.input}/${session.tokens.output}`);
 
 	const stockSession = await runSession({ agentDir: stock.agentDir, workDir: stock.workDir, prompt: workflowPrompt });
@@ -281,6 +358,78 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	// difference in the beta. The beta check above stays exact.
 	check("E", "stock reference completes the same task", stockContent?.trim() === "hello z-stack world", JSON.stringify(stockContent));
 	console.log(`      stock reference: elapsed ${stockSession.elapsedMs}ms, tool calls ${stockSession.toolCalls}, tokens in/out ${stockSession.tokens.input}/${stockSession.tokens.output}`);
+}
+
+// ---------------------------------------------------------------------------
+// H. Catalog drift (SC4) + SC7 handoff reporting: mid-session catalog changes must not
+// change what is advertised or reachable; the section states the /reload contract; an
+// invalid ZSTACK_HANDOFF_MS is reported exactly once across two turns.
+// ---------------------------------------------------------------------------
+{
+	const drift = makeAgentDir("drift", { installPackage: true });
+	const sandboxB = join(drift.scratch, "sandbox-b");
+	mkdirSync(sandboxB, { recursive: true });
+	writeFileSync(join(sandboxB, "hello.txt"), "hello z-stack");
+
+	const catalogRoot = join(drift.agentDir, "mcp", "servers");
+	mkdirSync(catalogRoot, { recursive: true });
+	writeFileSync(join(catalogRoot, "files.json"), JSON.stringify({
+		command: "node",
+		args: [fixtureServer, sandboxB],
+		description: "Fixture file server (sandbox B) for the drift check.",
+	}, null, 2));
+
+	const payloadFile = join(drift.scratch, "payload.json");
+	const probeFile = join(drift.scratch, "probe-results.json");
+	const pi = startPi(["--mode", "rpc", "--no-session", "-e", probeExt], {
+		cwd: drift.workDir,
+		env: {
+			PI_CODING_AGENT_DIR: drift.agentDir,
+			ZSTACK_LIVE_OUT: payloadFile,
+			ZSTACK_LIVE_PROBE: "1",
+			ZSTACK_LIVE_MCP_SERVER: "files",
+			ZSTACK_LIVE_DRIFT_CATALOG: catalogRoot,
+			ZSTACK_HANDOFF_MS: "not-a-number",
+			ZSTACK_LIVE_PROBE_OUT: probeFile,
+		},
+	});
+	try {
+		const probePrompt = "Call the zstack_probe tool now, with no arguments. Do not run any other commands.";
+		await pi.prompt(probePrompt);
+		await pi.settled();
+		const firstProbe = existsSync(probeFile) ? JSON.parse(readFileSync(probeFile, "utf8")) : [];
+		const byLabelFirst = Object.fromEntries(firstProbe.map((r) => [r.label, r]));
+		check("H", "baseline: catalog server callable before drift", byLabelFirst["mcp-tool-call-result"]?.passed === true, byLabelFirst["mcp-tool-call"]?.text?.slice(0, 80));
+
+		// The probe applied the mid-session catalog change itself (added "extra", removed
+		// "files") and verified reachability invariance in the same turn. A second trivial
+		// turn captures the next prompt: the section must still come from the session
+		// snapshot, not from the changed disk.
+		// The prompt response arrives at preflight, not at turn end, and waitFor scans
+		// existing records first — so wait for an agent_settled newer than the first turn's.
+		const settledBefore = pi.records.filter((r) => r.type === "agent_settled").length;
+		await pi.prompt("Reply with exactly: ok");
+		await pi.waitFor((record) => record.type === "agent_settled" && pi.records.indexOf(record) >= settledBefore, 180_000);
+		const secondProbe = existsSync(probeFile) ? JSON.parse(readFileSync(probeFile, "utf8")) : [];
+		const byLabel = Object.fromEntries(secondProbe.map((r) => [r.label, r]));
+		check("H", "removed catalog server is still reachable", byLabel["drift-removed-still-callable"]?.passed === true, byLabel["drift-removed-call"]?.text?.slice(0, 80));
+		check("H", "added catalog server is not reachable", byLabel["drift-added-not-callable"]?.passed === true, byLabel["drift-added-call"]?.text?.slice(0, 80));
+
+		const text = payloadText(payloadFile);
+		check("H", "prompt section still lists the session server", text.includes("- files: node"), "");
+		check("H", "prompt section omits the mid-session addition", !text.includes("- extra: node"), "");
+		check("H", "prompt section states the /reload contract", text.includes("/reload"), "");
+
+		check("H", "no false MCP-unreachable warning", !hasNotice(pi.records, UNREACHABLE_WARNING), "");
+
+		const handoffNotices = pi.records.filter((r) => /ZSTACK_HANDOFF_MS/.test(JSON.stringify(r)));
+		check("H", "invalid ZSTACK_HANDOFF_MS reported exactly once", handoffNotices.length === 1, `notices: ${handoffNotices.length}`);
+	}
+	finally {
+		await pi.stop().catch(() => { });
+		if (!keep)
+			rmSync(drift.scratch, { recursive: true, force: true });
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -370,7 +519,7 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 			rmSync(wake.scratch, { recursive: true, force: true });
 	}
 }
-// H. Invocation records: persisted per invocation, never in the model's context
+// I. Invocation records: persisted per invocation, never in the model's context
 // ---------------------------------------------------------------------------
 {
 	const session = await runSession({
@@ -383,7 +532,7 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const probe = existsSync(session.probeFile) ? JSON.parse(readFileSync(session.probeFile, "utf8")) : [];
 	const byLabel = Object.fromEntries(probe.map((r) => [r.label, r]));
 	const sessionFile = byLabel["session-file"]?.text ?? "";
-	check("H", "the probe session is persisted", sessionFile !== "" && existsSync(sessionFile), sessionFile);
+	check("I", "the probe session is persisted", sessionFile !== "" && existsSync(sessionFile), sessionFile);
 
 	const entries = sessionFile && existsSync(sessionFile)
 		? readFileSync(sessionFile, "utf8").split("\n").filter((line) => line.trim() !== "")
@@ -393,50 +542,50 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const records = entries.filter((entry) => entry.type === "custom" && entry.customType === "zstack-invocation").map((entry) => entry.data);
 	// The probe runs four bash commands that execute (inline success, nonzero exit, the detached
 	// job, and the inline deadline); rejected and withdrawn calls never invoke the shell.
-	check("H", "one record per executed bash invocation", records.length >= 4, `records: ${records.length} of ${entries.length} entries`);
-	check("H", "no other custom entry type appears", entries.every((entry) => entry.type !== "custom" || entry.customType === "zstack-invocation" || entry.customType === "zstack-job"), "");
+	check("I", "one record per executed bash invocation", records.length >= 4, `records: ${records.length} of ${entries.length} entries`);
+	check("I", "no other custom entry type appears", entries.every((entry) => entry.type !== "custom" || entry.customType === "zstack-invocation" || entry.customType === "zstack-job"), "");
 
 	const inline = records.find((record) => record.command === "echo probe-inline-ok");
-	check("H", "inline record carries command, cwd, outcome, and exit code",
+	check("I", "inline record carries command, cwd, outcome, and exit code",
 		Boolean(inline) && inline.schema === 1 && inline.outcome === "completed" && inline.exitCode === 0
 			&& inline.jobId === null && typeof inline.cwd === "string" && !Number.isNaN(Date.parse(inline.startedAt)),
 		JSON.stringify(inline ?? null));
-	check("H", "the record points at a trace file that holds the command",
+	check("I", "the record points at a trace file that holds the command",
 		Boolean(inline) && inline.observation?.method === "xtrace" && inline.observation.scope === "top-level-shell"
 			&& existsSync(inline.observation.tracePath)
 			&& readFileSync(inline.observation.tracePath, "utf8").includes("+ echo probe-inline-ok"),
 		JSON.stringify(inline?.observation ?? null));
-	check("H", "the trace lives beside the other job logs",
+	check("I", "the trace lives beside the other job logs",
 		Boolean(inline) && inline.observation?.tracePath === join(inline.logDir, "trace.log")
 			&& existsSync(join(inline.logDir, "stdout.log")) && existsSync(join(inline.logDir, "stderr.log")),
 		JSON.stringify(inline?.logDir ?? null));
-	check("H", "record output volume matches the run", Boolean(inline) && inline.outputBytes > 0, String(inline?.outputBytes));
-	check("H", "the record is fixed-size and claims no completeness",
+	check("I", "record output volume matches the run", Boolean(inline) && inline.outputBytes > 0, String(inline?.outputBytes));
+	check("I", "the record is fixed-size and claims no completeness",
 		records.every((record) => Buffer.byteLength(JSON.stringify(record), "utf8") < 2048
 			&& !/"complete"|"partial"|"unavailable"/.test(JSON.stringify(record.observation ?? {}))),
 		JSON.stringify(records.map((record) => Buffer.byteLength(JSON.stringify(record), "utf8"))));
 
 	const nonzero = records.find((record) => record.command === "exit 3");
-	check("H", "nonzero exit is recorded with its code", Boolean(nonzero) && nonzero.exitCode === 3 && nonzero.outcome === "completed", JSON.stringify(nonzero?.exitCode ?? null));
+	check("I", "nonzero exit is recorded with its code", Boolean(nonzero) && nonzero.exitCode === 3 && nonzero.outcome === "completed", JSON.stringify(nonzero?.exitCode ?? null));
 
 	const detached = records.find((record) => record.command.includes("probe-detached-ok"));
-	check("H", "a detached invocation names its job", Boolean(detached) && /^j[0-9a-f]+$/.test(detached.jobId ?? ""), JSON.stringify(detached?.jobId ?? null));
+	check("I", "a detached invocation names its job", Boolean(detached) && /^j[0-9a-f]+$/.test(detached.jobId ?? ""), JSON.stringify(detached?.jobId ?? null));
 
 	const timedOut = records.find((record) => record.command.includes("partial-before-deadline"));
-	check("H", "a deadline is recorded as timed_out", Boolean(timedOut) && timedOut.outcome === "timed_out", JSON.stringify(timedOut?.outcome ?? null));
+	check("I", "a deadline is recorded as timed_out", Boolean(timedOut) && timedOut.outcome === "timed_out", JSON.stringify(timedOut?.outcome ?? null));
 
 	// The command is verbatim: nothing is substituted out of it, so no redaction marker appears.
 	const serialized = JSON.stringify(records);
-	check("H", "the command is recorded verbatim, with no redaction markers",
+	check("I", "the command is recorded verbatim, with no redaction markers",
 		!serialized.includes("[redacted:"), "");
 	// The record is extension data: neither its ids nor its entry type reach the provider.
 	const payload = payloadText(session.payloadFile);
 	const recordIds = records.map((record) => record.id).filter((id) => typeof id === "string" && id !== "");
-	check("H", "records stay out of the provider context",
+	check("I", "records stay out of the provider context",
 		recordIds.length > 0 && recordIds.every((id) => !payload.includes(id)) && !payload.includes("zstack-invocation"),
 		`${recordIds.length} record ids checked`);
 	// The trace lives in its own file; the session JSONL never carries trace text.
-	check("H", "the session file holds no trace text",
+	check("I", "the session file holds no trace text",
 		!readFileSync(sessionFile, "utf8").includes("+ echo probe-inline-ok"), "");
 }
 

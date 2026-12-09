@@ -7,6 +7,7 @@
 
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +35,35 @@ function makeManager(overrides: { handoffMs?: number; killGraceMs?: number; idle
 	return { manager, notices, jobRoot };
 }
 
+/**
+ * Whether a pid still refers to a live process. kill(pid, 0) succeeds for zombies,
+ * so that check alone over-reports liveness in containers whose pid 1 does not reap
+ * orphans (Docker without --init, some sandboxes): killed descendants stay as
+ * zombies and liveness assertions wait for a reaper that never comes. On Linux, read
+ * the process state from /proc — the state is the first character after the closing
+ * ")" of the command field — and treat state Z, or a missing entry, as not alive.
+ * Elsewhere, fall back to ps, and finally to kill(pid, 0).
+ */
 function pidAlive(pid: number): boolean {
+	if (process.platform === "linux") {
+		try {
+			const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+			return stat[stat.lastIndexOf(")") + 2] !== "Z";
+		}
+		catch {
+			return false;
+		}
+	}
+	try {
+		const result = spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" });
+		if (!result.error) {
+			const state = (result.stdout ?? "").trim();
+			return state !== "" && !state.startsWith("Z");
+		}
+	}
+	catch {
+		// ps could not run; fall through to the signal probe.
+	}
 	try {
 		process.kill(pid, 0);
 		return true;
@@ -42,6 +71,18 @@ function pidAlive(pid: number): boolean {
 	catch {
 		return false;
 	}
+}
+
+// A killed descendant can linger as an unreaped zombie for a few ms; poll briefly so
+// liveness assertions are deterministic instead of racing the reaper.
+async function pidGone(pid: number, timeoutMs = 1000): Promise<boolean> {
+	const deadline = Date.now() + timeoutMs;
+	while (Date.now() < deadline) {
+		if (!pidAlive(pid))
+			return true;
+		await new Promise((resolve) => setTimeout(resolve, 25));
+	}
+	return !pidAlive(pid);
 }
 
 test("immediate success returns inline output and exit status", async () => {
@@ -99,6 +140,55 @@ test("handoff detaches a long command and the session keeps working", async () =
 	assert.equal(watched?.exitCode, 0);
 	assert.equal(notices.length, 1, "exactly one completion notice for a detached job");
 	assert.match(summarizeView(watched ?? detached.view), /completed/);
+});
+
+test("inline overflow returns a truncated result showing the end of the output", async () => {
+	// SC1/SC2: more than INLINE_COMBINED_MAX_BYTES, settled inside the handoff window.
+	// Regression: the overflow branch threw ReferenceError (OUTPUT_MAX_LINES was never
+	// imported) and, before the fix, the excerpt tailed the FIRST bytes of the output.
+	const { manager } = makeManager({ handoffMs: 3000 });
+	const result = await manager.run({
+		command: "for i in $(seq 1 200000); do echo $i-MID; done; echo END-MARKER-XYZ",
+		cwd: tmpdir(),
+		deadlineSeconds: 30,
+	});
+	assert.equal(result.inline, true, "settles inside the handoff window");
+	assert.equal(result.view.outcome, "completed");
+	assert.equal(result.view.error, undefined, "no thrown error");
+	assert.equal(result.output.truncated, true);
+	const inlineLines = result.output.text.trim().split("\n");
+	assert.ok(inlineLines.length <= 2000, "inline text respects the line cap");
+	assert.equal(inlineLines.at(-1), "END-MARKER-XYZ", "inline text ends with the final line");
+	assert.notEqual(inlineLines[0], "1-MID", "inline text is the end of the output, not the beginning");
+	const logTail = readFileSync(result.view.stdoutLog, "utf8").trim().split("\n").at(-1);
+	assert.equal(inlineLines.at(-1), logTail, "the last inline line also appears in the log tail");
+	await manager.shutdownAll();
+});
+
+test("aborting an overflowing command still returns a truncated inline result", async () => {
+	// SC1 abort variant: the command emits over the cap, then keeps running until aborted.
+	const { manager } = makeManager({ handoffMs: 3000 });
+	const controller = new AbortController();
+	// The producer is fast (sed, not a bash loop) so the tail is emitted deterministically
+	// before the abort fires.
+	const pending = manager.run({
+		command: "seq 1 200000 | sed 's/$/-MID/'; echo ABORT-TAIL; sleep 30",
+		cwd: tmpdir(),
+		deadlineSeconds: 30,
+		signal: controller.signal,
+	});
+	setTimeout(() => controller.abort(), 1000);
+	try {
+		const result = await pending;
+		assert.equal(result.aborted, true);
+		assert.equal(result.inline, true);
+		assert.equal(result.output.truncated, true);
+		const inlineLines = result.output.text.trim().split("\n");
+		assert.equal(inlineLines.at(-1), "ABORT-TAIL", "the tail survives the abort");
+	}
+	finally {
+		await manager.shutdownAll();
+	}
 });
 
 test("a backgrounded child does not turn a completed command into timed_out", async () => {
@@ -252,7 +342,7 @@ test("deadline is absolute from start, kills the group, and keeps partial output
 	assert.match(readFileSync(result.view.stdoutLog, "utf8"), /partial/, "partial output kept");
 
 	const childPid = Number(readFileSync(pidFile, "utf8").trim());
-	assert.ok(!pidAlive(childPid), "the background child was killed with the group");
+	assert.ok(await pidGone(childPid), "the background child was killed with the group");
 	assert.equal(notices.length, 0, "an inline deadline result delivers itself; no notice");
 	rmSync(pidFile, { force: true });
 });
@@ -297,7 +387,7 @@ test("cancel kills the group and reports cancelled without a notice", async () =
 	assert.equal(cancelled?.outcome, "cancelled");
 	assert.equal(cancelled?.cancelRequested, true);
 	const childPid = Number(readFileSync(pidFile, "utf8").trim());
-	assert.ok(!pidAlive(childPid), "cancel kills the whole group");
+	assert.ok(await pidGone(childPid), "cancel kills the whole group");
 	assert.equal(notices.length, 0, "cancellation delivers inline; no notice");
 	// Cancelling a terminal job is a no-op that returns its state.
 	const again = await manager.cancel(detached.view.jobId);
@@ -315,6 +405,43 @@ test("watch never blocks indefinitely", async () => {
 	await manager.cancel(detached.view.jobId);
 });
 
+test("watch clears its bounded-wait timer and abort listener when it returns", async () => {
+	// SC7: the bounded-wait timer and abort listener must not leak after watch returns.
+	const { manager } = makeManager({ handoffMs: 30 });
+	const detached = await manager.run({ command: "sleep 5", cwd: tmpdir(), deadlineSeconds: 60 });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const live = new Set<ReturnType<typeof setTimeout>>();
+	try {
+		globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+			const timer = realSetTimeout(...args);
+			live.add(timer);
+			return timer;
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((timer?: ReturnType<typeof setTimeout>) => {
+			live.delete(timer);
+			return realClearTimeout(timer);
+		}) as typeof clearTimeout;
+
+		const seen = await manager.watch(detached.view.jobId, 30);
+		assert.equal(seen?.outcome, "running");
+		assert.equal(live.size, 0, "the bounded-wait timer is cleared when watch returns on timeout");
+
+		const controller = new AbortController();
+		const pending = manager.watch(detached.view.jobId, 5000, controller.signal);
+		controller.abort();
+		const aborted = await pending;
+		assert.equal(aborted?.outcome, "running");
+		assert.equal(live.size, 0, "the bounded-wait timer is cleared when watch returns on abort");
+	}
+	finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+		await manager.cancel(detached.view.jobId);
+		await manager.shutdownAll();
+	}
+});
+
 test("session shutdown kills every running group, marks them cancelled, idempotent", async () => {
 	const pidFile = join(tmpdir(), `zstack-shutdown-pid-${process.pid}.txt`);
 	const { manager, notices } = makeManager({ handoffMs: 30, killGraceMs: 100 });
@@ -329,8 +456,121 @@ test("session shutdown kills every running group, marks them cancelled, idempote
 	assert.equal(manager.status(first.view.jobId)?.outcome, "cancelled");
 	assert.equal(manager.status(second.view.jobId)?.outcome, "cancelled");
 	const childPid = Number(readFileSync(pidFile, "utf8").trim());
-	assert.ok(!pidAlive(childPid), "no orphaned command trees");
+	assert.ok(await pidGone(childPid), "no orphaned command trees");
 	assert.equal(notices.length, 0, "shutdown suppresses notices");
+});
+
+test("shutdown reaps a SIGTERM-ignoring descendant after the shell exits (shape A)", async () => {
+	// SC3: the shell exits, but a backgrounded descendant that ignores SIGTERM still
+	// holds the pipes. Regression: SIGKILL escalation only ran while the job was
+	// "running" and shutdownAll stopped waiting once targets were terminal, so the
+	// orphan outlived the session. Grace semantics for running jobs are unchanged.
+	const pidFile = join(tmpdir(), `zstack-sc3-pid-${process.pid}.txt`);
+	const { manager } = makeManager({ handoffMs: 500, killGraceMs: 150 });
+	try {
+		const result = await manager.run({
+			command: `trap '' TERM; echo started; sleep 20 & echo $! > ${pidFile}; exit 0`,
+			cwd: tmpdir(),
+			deadlineSeconds: 30,
+		});
+		assert.equal(result.inline, true);
+		assert.equal(result.view.outcome, "completed");
+		await manager.shutdownAll();
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+// Shapes B, C, and D (finding 1): the shell dies on SIGTERM while a backgrounded
+// descendant ignores it and still holds the pipes. Regression: #settle cleared the
+// SIGKILL escalation timer before it fired (and left the handle set), so the
+// descendant survived cancel(), deadline kills, and shutdown-while-running. Shape A
+// (the shell exits before any kill) is the test above.
+const TERM_IGNORING_DESCENDANT = (pidFile: string) => `(trap '' TERM; exec sleep 60) & echo $! > ${pidFile}; wait`;
+
+test("shutdown reaps a SIGTERM-ignoring descendant after cancel (shape B)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3b-pid-${process.pid}.txt`);
+	const { manager } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, false, "the command outlives the handoff window");
+		const cancelled = await manager.cancel(result.view.jobId);
+		assert.equal(cancelled?.outcome, "cancelled");
+		await manager.shutdownAll();
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("shutdown reaps a SIGTERM-ignoring descendant after the deadline kill (shape C)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3c-pid-${process.pid}.txt`);
+	const { manager } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 1 });
+		assert.equal(result.inline, false, "the deadline (1s) is after the handoff window (300ms)");
+		const watched = await manager.watch(result.view.jobId, 3000);
+		assert.equal(watched?.outcome, "timed_out");
+		await manager.shutdownAll();
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("shutdown reaps a SIGTERM-ignoring descendant of a running job (shape D)", async () => {
+	const pidFile = join(tmpdir(), `zstack-sc3d-pid-${process.pid}.txt`);
+	const { manager, notices } = makeManager({ handoffMs: 300, killGraceMs: 150 });
+	try {
+		const result = await manager.run({ command: TERM_IGNORING_DESCENDANT(pidFile), cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, false, "the command outlives the handoff window");
+		await manager.shutdownAll();
+		assert.equal(manager.status(result.view.jobId)?.outcome, "cancelled");
+		const childPid = Number(readFileSync(pidFile, "utf8").trim());
+		assert.ok(await pidGone(childPid, 1500), "the SIGTERM-ignoring descendant is gone after shutdownAll");
+		assert.equal(notices.length, 0, "shutdown suppresses notices");
+	}
+	finally {
+		rmSync(pidFile, { force: true });
+	}
+});
+
+test("a normally exiting job leaves no pending timers after shutdownAll", async () => {
+	// Guard for the escalation fix: #settle deliberately leaves the SIGKILL timer armed
+	// so a SIGTERM-ignoring descendant is still reaped, but a job that exits normally
+	// never arms it and shutdownAll must leave nothing pending. Same setTimeout/
+	// clearTimeout tracking technique as the watch timer test.
+	const { manager } = makeManager({ handoffMs: 300 });
+	const realSetTimeout = globalThis.setTimeout;
+	const realClearTimeout = globalThis.clearTimeout;
+	const live = new Set<ReturnType<typeof setTimeout>>();
+	try {
+		globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+			const timer = realSetTimeout(...args);
+			live.add(timer);
+			return timer;
+		}) as typeof setTimeout;
+		globalThis.clearTimeout = ((timer?: ReturnType<typeof setTimeout>) => {
+			live.delete(timer);
+			return realClearTimeout(timer);
+		}) as typeof clearTimeout;
+		const result = await manager.run({ command: "echo done", cwd: tmpdir(), deadlineSeconds: 30 });
+		assert.equal(result.inline, true);
+		assert.equal(result.view.outcome, "completed");
+		await manager.shutdownAll();
+		assert.equal(live.size, 0, "no pending timers after shutdownAll resolves");
+	}
+	finally {
+		globalThis.setTimeout = realSetTimeout;
+		globalThis.clearTimeout = realClearTimeout;
+	}
 });
 
 test("spawn failure surfaces as an inline error, not a notice", async () => {

@@ -44,6 +44,9 @@ for path in [Path('README.md'), Path('THIRD-PARTY.md'), *Path('skills').rglob('*
         assert (path.parent / link).is_file(), (path, link)
 PY
 
+# Deterministic suites (SC8): run them here so SC1-SC3 regressions fail this command.
+node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts
+
 for host in codex claude agents; do
     target="$scratch/$host with spaces"
     mkdir -- "$target"
@@ -79,4 +82,4 @@ if bash install.sh codex "$scratch/collision"; then
 fi
 grep -Fxq 'existing skill' "$scratch/collision/.agents/skills/tdd/SKILL.md"
 test ! -e "$scratch/collision/.agents/skills/diagnosing-bugs"
-echo 'Catalog, links, idempotency, and collision checks passed.'
+echo 'Catalog, links, idempotency, collision, and deterministic-suite checks passed.'
