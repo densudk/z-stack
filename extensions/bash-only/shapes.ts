@@ -33,8 +33,18 @@ export const IDLE_GRACE_MS = 100;
 /** Cap for the in-memory combined output used only by the inline handoff path. */
 export const INLINE_COMBINED_MAX_BYTES = 1024 * 1024;
 
-/** Stdio slot that carries the bash trace descriptor (`BASH_XTRACEFD` points at it). Never stderr, so command output is unaffected. */
-export const TRACE_STDIO_SLOT = 3;
+/**
+ * Stdio slot that carries the bash trace descriptor (`BASH_XTRACEFD` points at it). Never
+ * stderr, so command output is unaffected, and high enough that scripts do not reuse it: a
+ * script doing `exec 3>f` would otherwise receive xtrace lines in its own file, and after
+ * `exec 3>&-` they would leak to stderr.
+ *
+ * Verified on Linux (node 24, bash 5.3): `spawn` honours a stdio slot this high only when the
+ * array is dense — a sparse `["ignore","pipe","pipe"]` with index 63 assigned drops the
+ * descriptor, and bash then writes its trace to stderr. So the spawn fills the whole array.
+ * 63 stays below the usual `RLIMIT_NOFILE` of 1024, and no extra fd reaches the child.
+ */
+export const TRACE_STDIO_SLOT = 63;
 
 export type JobOutcome = "running" | "completed" | "timed_out" | "cancelled";
 export type JobOp = "status" | "output" | "watch" | "cancel";

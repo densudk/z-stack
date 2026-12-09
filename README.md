@@ -32,7 +32,7 @@ Pi also discovers `.agents/skills/`. Avoid installing the same catalog twice int
 The package ships a Pi extension that gives the model exactly one tool (`bash`): commands that finish quickly return inline, longer commands detach into a job you can watch, read, and cancel, and cataloged MCP servers are reachable from the shell. It is **enabled by default** when the package is installed, and the provider sees only `bash` (the other built-in tools are withdrawn).
 
 - **MCP catalog:** servers are declared under `<agent-dir>/mcp/servers/` (one JSON file per server, `mcpServers` shape). They are loaded natively by Pi; the model reaches them from bash with `mcp/search`, `mcp/<server>/tools/<tool> --help`, then `mcp/<server>/tools/<tool> --name value`. A same-named `mcp.json` server wins over a catalog entry.
-- **Invocation records:** every command produces one structured record (command, cwd, outcome, exit code, trace, resolved executables, output volume) persisted as a session entry — provenance you can audit, never shown to the model.
+- **Invocation records:** every command that runs through the job manager produces one fixed-size record (command, cwd, outcome, exit code, output bytes, and a path to its trace file) persisted as a session entry — provenance you can audit, never shown to the model. MCP bridge calls and `job` ops are not recorded in this beta.
 - **One-run kill switch:** `ZSTACK_BASH=0` makes the extension do nothing (stock Pi behavior).
 - **Disable for good:** use Pi's settings package filter for z-stack (`"extensions": []` or `["!extensions/bash-only/*"]`), or run Pi without the package.
 

@@ -12,8 +12,9 @@
  *   withdrawn), and points the prompt at the catalog.
  * - Runs commands through the JobManager: ~3s handoff, absolute execution deadline,
  *   job ops, one completion notice per detached job, session-scoped cleanup.
- * - Records every invocation as one structured session entry (`zstack-invocation`),
- *   persisted but never sent to the model; it renders in the transcript.
+ * - Records every command that runs through the job manager as one fixed-size session
+ *   entry (`zstack-invocation`), persisted but never sent to the model; it renders in the
+ *   transcript. MCP bridge calls and `job` ops are not recorded in this beta.
  *
  * Kill switch: `ZSTACK_BASH=0` makes the extension do nothing (stock Pi behavior).
  * Disable for good through Pi's settings package filter for z-stack
@@ -31,7 +32,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { Box, Text } from "@earendil-works/pi-tui";
 
-import { JobManager, readLogTail, summarizeView, type JobView } from "./jobs.ts";
+import { detectTraceSupport, JobManager, readLogTail, summarizeView, type JobView } from "./jobs.ts";
 import { compactRecordLine, detailRecordLines, type InvocationRecord } from "./records.ts";
 import { loadCatalog, describeEntry } from "./mcp.ts";
 import { createBashOnlyTool } from "./tool.ts";
@@ -51,6 +52,9 @@ const RECORD_ENTRY_TYPE = "zstack-invocation";
 
 /** Trace lines shown when a record entry is expanded. */
 const RENDERED_TRACE_LINES = 20;
+
+/** Fallback line for a record that cannot be rendered: the transcript must never break. */
+const RECORD_FALLBACK = "invocation record (could not be rendered)";
 
 function readHandoffMs(): number {
 	const raw = process.env.ZSTACK_HANDOFF_MS;
@@ -135,19 +139,26 @@ export default function (pi: ExtensionAPI) {
 		return;
 
 	// Records render in the transcript as durable provenance the model never sees: one compact
-	// line per invocation, the resolved executables and the trace when expanded.
+	// line per invocation, the log directory and a bounded trace excerpt when expanded. A record
+	// that cannot be rendered falls back to one line — rendering must never break the transcript.
 	pi.registerEntryRenderer<InvocationRecord>(RECORD_ENTRY_TYPE, (entry, { expanded }, theme) => {
-		const record = entry.data;
-		if (!record)
-			return undefined;
 		const box = new Box(1, 1, (text) => theme.bg("customMessageBg", text));
-		const line = compactRecordLine(record);
-		box.addChild(new Text(`${theme.fg("accent", line.marker)} ${theme.fg("muted", line.text)}`, 0, 0));
-		if (expanded) {
-			for (const line of detailRecordLines(record, RENDERED_TRACE_LINES))
-				box.addChild(new Text(theme.fg("dim", line), 0, 0));
+		try {
+			const record = entry.data;
+			if (!record)
+				return undefined;
+			const line = compactRecordLine(record);
+			box.addChild(new Text(`${theme.fg("accent", line.marker)} ${theme.fg("muted", line.text)}`, 0, 0));
+			if (expanded) {
+				for (const detail of detailRecordLines(record, RENDERED_TRACE_LINES))
+					box.addChild(new Text(theme.fg("dim", detail), 0, 0));
+			}
+			return box;
 		}
-		return box;
+		catch {
+			box.addChild(new Text(theme.fg("muted", RECORD_FALLBACK), 0, 0));
+			return box;
+		}
 	});
 
 	const mcpRoot = process.env.ZSTACK_MCP_ROOT
@@ -232,11 +243,15 @@ export default function (pi: ExtensionAPI) {
 			? join(sessionDir, "zstack-jobs")
 			: join(tmpdir(), "pi-zstack-jobs", sessionId);
 		const shellConfig = getShellConfig();
+		// One async version probe per shell per session, resolved before the first command: bash
+		// older than 4.1 writes xtrace to stderr, so tracing there would change command output.
+		const tracing = await detectTraceSupport(shellConfig.shell, shellConfig.args);
 		jobs = new JobManager({
 			jobRoot,
 			shell: shellConfig.shell,
 			shellArgs: shellConfig.args,
 			env: () => sessionEnv(ctx),
+			tracing,
 			handoffMs,
 			onNaturalTerminal: notifyCompletion,
 			// One record per invocation, persisted as a session entry and never sent to the

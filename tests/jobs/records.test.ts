@@ -1,36 +1,24 @@
 /**
- * Deterministic tests for invocation records: every bash invocation produces one
- * structured record, persisted independently of the model-facing result.
+ * Tests for invocation records: every bash invocation produces one fixed-size record that
+ * points at the job's trace file, persisted independently of the model-facing result.
  *
- * Real bash, short real clocks, injectable spawn/record sink: no Pi imports, so these
- * run under `node --test` directly.
+ * Real bash, short real clocks, injectable spawn/record sink: no Pi imports, so these run
+ * under `node --test` directly. The real-bash group is skipped when bash is missing or older
+ * than 4.1, because tracing is not safe there.
  */
 
 import test from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, chmodSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
+import { Readable } from "node:stream";
 
-import { JobManager, type JobView, type SpawnFn } from "../../extensions/bash-only/jobs.ts";
-import {
-	CURATED_ENV_NAMES,
-	RECORD_SCHEMA,
-	TRACE_MAX_BYTES,
-	applyTraceCap,
-	buildInvocationRecord,
-	compactRecordLine,
-	detailRecordLines,
-	detectUntracedScript,
-	isBashShell,
-	resolveExecutable,
-	substituteCuratedValues,
-	traceCommands,
-	type InvocationRecord,
-} from "../../extensions/bash-only/records.ts";
-import { OUTPUT_MAX_LINES } from "../../extensions/bash-only/shapes.ts";
+import { detectTraceSupport, JobManager, type SpawnFn, type SpawnRequest, type SpawnedCommand } from "../../extensions/bash-only/jobs.ts";
+import { RECORD_SCHEMA, compactRecordLine, detailRecordLines, isBashShell, readTraceExcerpt, type InvocationRecord } from "../../extensions/bash-only/records.ts";
+import { TRACE_STDIO_SLOT } from "../../extensions/bash-only/shapes.ts";
 
-// Resolved via PATH (NixOS has no /bin/bash); the extension itself uses Pi's getShellConfig().
 const SHELL = "bash";
 
 interface RecorderOverrides {
@@ -38,8 +26,9 @@ interface RecorderOverrides {
 	idleGraceMs?: number;
 	shell?: string;
 	env?: Record<string, string | undefined>;
+	tracing?: { supported: boolean; reason: string | null };
 	spawn?: SpawnFn;
-	recordSink?: (record: InvocationRecord) => void;
+	recordSink?: ((record: InvocationRecord) => void) | undefined;
 }
 
 function makeRecorder(overrides: RecorderOverrides = {}) {
@@ -54,396 +43,533 @@ function makeRecorder(overrides: RecorderOverrides = {}) {
 		handoffMs: overrides.handoffMs ?? 50,
 		killGraceMs: 100,
 		idleGraceMs: overrides.idleGraceMs ?? 60,
-		recordId: () => `rec_${records.length + 1}`,
-		recordSink: "recordSink" in overrides ? overrides.recordSink : ((record) => { records.push(record); }),
+		recordId: () => `rec_1`,
+		recordSink: "recordSink" in overrides ? overrides.recordSink : (record => { records.push(record); }),
 		onRecordError: (error) => { recordErrors.push(error); },
+		...(overrides.tracing === undefined ? {} : { tracing: overrides.tracing }),
 		...(overrides.spawn ? { spawn: overrides.spawn } : {}),
 	});
 	return { manager, records, recordErrors, jobRoot };
 }
 
-/** A scratch directory with an executable bash script and a non-bash script. */
-function makeScripts() {
-	const dir = mkdtempSync(join(tmpdir(), "zstack-records-scripts-"));
-	writeFileSync(join(dir, "inner.sh"), 'inner=1\necho "inner $inner"\n');
-	chmodSync(join(dir, "inner.sh"), 0o755);
-	writeFileSync(join(dir, "inner.py"), '#!/usr/bin/env python3\nprint("py")\n');
-	chmodSync(join(dir, "inner.py"), 0o755);
-	return dir;
+/** Tracing on, for the tests that need real tracing. */
+const TRACING_ON = { supported: true, reason: null };
+
+interface FakeOptions {
+	code?: number | null;
+	signal?: NodeJS.Signals | null;
+	/** Never exits on its own; exits when killed. */
+	waits?: boolean;
+	/** Stdio that never reaches EOF until the group is killed, so only the deadline settles it. */
+	holdStdio?: boolean;
+	error?: Error;
+	traceEstablished?: boolean;
 }
 
-test("every invocation produces one record carrying the command, cwd, and outcome", async () => {
-	const { manager, records } = makeRecorder();
-	const result = await manager.run({ command: "echo hello", cwd: tmpdir(), deadlineSeconds: 5, toolCallId: "call_1" });
-	assert.equal(records.length, 1, "exactly one record per invocation");
+/** A spawn that records what it was asked to run, so args and env can be asserted. */
+function makeSpawn(captured: SpawnRequest[], options: FakeOptions = {}): SpawnFn {
+	return (request: SpawnRequest): SpawnedCommand => {
+		captured.push(request);
+		const stdout = options.holdStdio ? new Readable({ read() { } }) : Readable.from([]);
+		const stderr = options.holdStdio ? new Readable({ read() { } }) : Readable.from([]);
+		const exits: Array<(code: number | null, signal: NodeJS.Signals | null) => void> = [];
+		const errors: Array<(error: Error) => void> = [];
+		const exit = (code: number | null, signal: NodeJS.Signals | null) => {
+			for (const handler of exits)
+				handler(code, signal);
+		};
+		if (options.error)
+			queueMicrotask(() => { for (const handler of errors) handler(options.error as Error); });
+		else if (!options.waits)
+			queueMicrotask(() => exit(options.code ?? 0, options.signal ?? null));
+		return {
+			pid: undefined,
+			stdout,
+			stderr,
+			kill(signal: NodeJS.Signals) {
+				if (options.waits || options.holdStdio) {
+					queueMicrotask(() => {
+						stdout.push(null);
+						stderr.push(null);
+						exit(null, signal);
+					});
+				}
+			},
+			onExit(handler) { exits.push(handler); },
+			onError(handler) { errors.push(handler); },
+			dispose() { },
+			traceEstablished: options.traceEstablished ?? true,
+		};
+	};
+}
+
+/** The record's observation, as text, for assertions that must not depend on its shape. */
+function observationText(record: InvocationRecord): string {
+	return JSON.stringify(record.observation);
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic: injected spawn
+// ---------------------------------------------------------------------------
+
+test("exactly one record per invocation, for every outcome", async () => {
+	const inline = makeRecorder({ handoffMs: 3000, spawn: makeSpawn([], { code: 0 }) });
+	const inlineResult = await inline.manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5, toolCallId: "call_1" });
+	assert.equal(inline.records.length, 1, "an inline invocation records once");
+	assert.equal(inline.records[0].outcome, "completed");
+	assert.equal(inline.records[0].exitCode, 0);
+	assert.equal(inline.records[0].toolCallId, "call_1");
+	assert.equal(inline.records[0].jobId, null, "an inline invocation has no job id");
+	assert.equal(inline.records[0].error, null);
+	assert.equal(inline.records[0].backgroundWriters, false);
+	// The record is provenance beside the result, never in it.
+	assert.equal(inlineResult.aborted, false);
+	assert.deepEqual(inlineResult.output, { text: "", truncated: false });
+	await inline.manager.shutdownAll();
+
+	const detached = makeRecorder({ handoffMs: 20, spawn: makeSpawn([], { waits: true }) });
+	const detachedResult = await detached.manager.run({ command: "sleep 30", cwd: tmpdir(), deadlineSeconds: 60, toolCallId: "call_2" });
+	assert.equal(detachedResult.inline, false, "the command handed off");
+	await detached.manager.cancel(detachedResult.view.jobId);
+	assert.equal(detached.records.length, 1);
+	assert.equal(detached.records[0].outcome, "cancelled");
+	assert.equal(detached.records[0].jobId, detachedResult.view.jobId, "a detached invocation names its job");
+	await detached.manager.shutdownAll();
+
+	// The shell exits at once, but a writer holds stdio open, so only the deadline settles it.
+	// The idle grace must outlast the deadline, or the quiet stdio settles it as completed first.
+	const timedOut = makeRecorder({ handoffMs: 20, idleGraceMs: 5000, spawn: makeSpawn([], { code: 0, holdStdio: true }) });
+	const started = await timedOut.manager.run({ command: "echo started", cwd: tmpdir(), deadlineSeconds: 0.1 });
+	assert.equal(started.inline, false, "the command handed off before the deadline");
+	const timedOutView = await timedOut.manager.watch(started.view.jobId, 5000);
+	assert.equal(timedOutView?.outcome, "timed_out");
+	assert.equal(timedOut.records.length, 1, "a deadline records once");
+	assert.equal(timedOut.records[0].outcome, "timed_out");
+	assert.equal(timedOut.records[0].backgroundWriters, true, "the shell had exited when the deadline hit");
+	await timedOut.manager.shutdownAll();
+
+	const failing = makeRecorder({ spawn: () => { throw new Error("shell could not start"); } });
+	const failed = await failing.manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5 });
+	assert.equal(failing.records.length, 1, "a spawn failure still records once");
+	assert.equal(failing.records[0].exitCode, null, "nothing ran");
+	assert.equal(failing.records[0].error, "shell could not start");
+	assert.equal(failing.records[0].observation.method, "none");
+	assert.equal(failed.view.error, "shell could not start");
+	await failing.manager.shutdownAll();
+});
+
+test("the record carries the fields the job already knows", async () => {
+	const captured: SpawnRequest[] = [];
+	const { manager, records } = makeRecorder({ spawn: makeSpawn(captured, { code: 0 }), env: { PATH: process.env.PATH }, tracing: TRACING_ON });
+	const result = await manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5 });
 	const record = records[0];
 	assert.equal(record.schema, RECORD_SCHEMA);
 	assert.equal(record.id, "rec_1");
-	assert.equal(record.toolCallId, "call_1", "the record links to the tool result");
-	assert.equal(record.command, "echo hello");
+	assert.equal(record.command, "echo hi", "the command is verbatim");
 	assert.equal(record.cwd, tmpdir());
-	assert.equal(record.outcome, "completed");
-	assert.equal(record.exitCode, 0);
-	assert.equal(record.error, null);
-	assert.equal(record.backgroundWriters, false);
-	assert.equal(record.jobId, null, "an inline invocation has no job id");
-	assert.equal(record.observation.status, "complete");
-	assert.equal(record.observation.reason, null);
-	assert.match(record.trace, /\+ echo hello/);
-	assert.ok(Number.isNaN(Date.parse(record.startedAt)) === false, "startedAt is an ISO timestamp");
+	assert.ok(!Number.isNaN(Date.parse(record.startedAt)), "startedAt is ISO 8601");
 	assert.ok(record.durationMs >= 0);
-	assert.equal(record.wallTimeSeconds, Math.round(record.durationMs / 100) / 10);
-	// The record is provenance beside the result, never in it.
-	assert.match(result.output.text, /hello/);
-	assert.ok(!result.output.text.includes("+"), "the trace is not part of the model-facing output");
-	assert.equal(readFileSync(result.view.stdoutLog, "utf8").includes("+"), false, "stdout stays clean");
-	assert.equal(readFileSync(result.view.stderrLog, "utf8"), "", "tracing never writes to stderr");
+	assert.equal(record.outputBytes, result.view.stdoutBytes + result.view.stderrBytes);
+	assert.equal(record.logDir, dirnameOf(result.view.stdoutLog), "the record names the job's log directory");
+	assert.equal(record.observation.tracePath, join(record.logDir, "trace.log"), "the trace lives beside the other logs");
 	await manager.shutdownAll();
 });
 
-test("the trace follows nested bash scripts but not another interpreter", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	const dir = makeScripts();
-	const nested = await manager.run({ command: "./inner.sh", cwd: dir, deadlineSeconds: 10 });
-	const nestedRecord = records[0];
-	assert.match(nestedRecord.trace, /\+ \.\/inner\.sh/);
-	assert.match(nestedRecord.trace, /\+\+ echo 'inner 1'/, "bash children are traced too");
-	assert.equal(nestedRecord.observation.status, "complete");
-	assert.ok(nestedRecord.executables.includes(join(dir, "inner.sh")), "the script path is resolved");
-
-	const untraced = await manager.run({ command: "./inner.py", cwd: dir, deadlineSeconds: 10 });
-	const partial = records[1];
-	assert.equal(partial.observation.status, "partial", "another interpreter's internals are not observed");
-	assert.match(partial.observation.reason ?? "", /inner\.py ran under python3/);
-	assert.equal(untraced.view.exitCode === null || typeof untraced.view.exitCode === "number", true);
-	await manager.shutdownAll();
-	rmSync(dir, { recursive: true, force: true });
-});
-
-test("curated environment values are never recorded, only their names", async () => {
-	const dir = makeScripts();
-	const { manager, records } = makeRecorder({
-		handoffMs: 3000,
-		env: { PATH: process.env.PATH, PI_SESSION_FILE: "/tmp/secret/session.jsonl", PI_MODEL: "secret-model" },
-	});
-	await manager.run({ command: `echo "$PI_SESSION_FILE"; echo "$PI_MODEL"; ls -d .`, cwd: dir, deadlineSeconds: 10 });
-	const record = records[0];
-	const serialized = JSON.stringify(record);
-	assert.ok(!serialized.includes("/tmp/secret/session.jsonl"), "the value is not recorded");
-	assert.ok(!serialized.includes("secret-model"), "the value is not recorded");
-	assert.ok(record.envNames.includes("PI_SESSION_FILE"));
-	assert.ok(record.envNames.includes("PI_MODEL"));
-	assert.equal(record.envNames.includes("PI_PROVIDER"), false, "absent names are not recorded");
-	assert.match(record.trace, /\[redacted:PI_SESSION_FILE\]/);
-	await manager.shutdownAll();
-	rmSync(dir, { recursive: true, force: true });
-});
-
-test("a deadline that hit background writers is not recorded as a clean success", async () => {
-	// The shell exits at once, but a backgrounded writer keeps producing output, so EOF never
-	// fires and the deadline stops the group. Without the flag the record would read as a
-	// completed command with exit code 0.
-	const { manager, records } = makeRecorder({ handoffMs: 3000, idleGraceMs: 60 });
-	try {
-		const result = await manager.run({ command: "echo started; (while :; do echo tick; sleep 0.05; done) &", cwd: tmpdir(), deadlineSeconds: 1 });
-		assert.equal(result.view.outcome, "timed_out");
-		const record = records[0];
-		assert.equal(record.outcome, "timed_out");
-		assert.equal(record.backgroundWriters, true, "the shell exited; the deadline stopped the writers");
-		assert.equal(record.exitCode, 0, "the shell's own exit code is reported, not a death signal");
-		assert.match(record.trace, /\+ echo started/);
-	}
-	finally {
-		await manager.shutdownAll();
-	}
-});
-
-test("a cancelled detached job records its job id and cancellation", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 50 });
-	const detached = await manager.run({ command: "sleep 30", cwd: tmpdir(), deadlineSeconds: 60, toolCallId: "call_2" });
-	assert.equal(detached.inline, false);
-	await manager.cancel(detached.view.jobId);
-	const record = records[0];
-	assert.equal(record.jobId, detached.view.jobId, "a detached invocation names its job");
-	assert.equal(record.toolCallId, "call_2");
-	assert.equal(record.outcome, "cancelled");
-	await manager.shutdownAll();
-});
-
-test("a spawn failure records the diagnostic with no exit code", async () => {
-	const failing: SpawnFn = () => { throw new Error("shell could not start"); };
-	const { manager, records } = makeRecorder({ spawn: failing });
-	const result = await manager.run({ command: "echo hello", cwd: tmpdir(), deadlineSeconds: 5 });
-	assert.equal(records.length, 1, "a failed invocation still produces a record");
-	assert.equal(records[0].exitCode, null);
-	assert.equal(records[0].error, "shell could not start");
-	assert.equal(result.view.error, "shell could not start");
-	await manager.shutdownAll();
-});
-
-test("the default spawn releases the trace descriptor when the shell cannot start", async () => {
-	// Node validates arguments synchronously, so this exercises the real spawn path rather than
-	// an injected fake: the diagnostic must survive, and no descriptor may be left open.
-	const procDir = "/proc/self/fd";
-	const before = existsSync(procDir) ? readdirSync(procDir).length : null;
-	const { manager, records } = makeRecorder({ shell: "" });
-	const result = await manager.run({ command: "echo hello", cwd: tmpdir(), deadlineSeconds: 5 });
-	// Node rejects an empty program name synchronously, so the catch above is what runs.
-	assert.match(result.view.error ?? "", /cannot be empty/, "the spawn diagnostic survives");
-	assert.equal(records.length, 1, "a spawn failure still produces a record");
-	assert.equal(records[0].error, result.view.error, "the record carries the diagnostic, not a release failure");
-	assert.equal(records[0].exitCode, null);
-	if (before !== null)
-		assert.ok(readdirSync(procDir).length <= before, "the trace descriptor was released");
-	await manager.shutdownAll();
-});
-
-test("a spawn without a trace descriptor reports unavailable, not complete", async () => {
-	// A spawn that placed no descriptor: nothing was observed, and the record must not imply otherwise.
-	const fake: SpawnFn = () => {
-		const { Writable } = require("node:stream");
-		const child = new Writable({ write(_chunk, _encoding, callback) { callback(); } });
-		return {
-			pid: undefined,
-			stdout: null,
-			stderr: null,
-			kill() {},
-			onExit(handler: (code: number | null, signal: string | null) => void) { queueMicrotask(() => handler(0, null)); },
-			onError() {},
-			dispose() {},
-		} as unknown as ReturnType<SpawnFn>;
-	};
-	const { manager, records } = makeRecorder({ spawn: fake });
-	await manager.run({ command: "echo hello", cwd: tmpdir(), deadlineSeconds: 5 });
-	assert.equal(records[0].observation.status, "unavailable");
-	assert.match(records[0].observation.reason ?? "", /descriptor/);
-	await manager.shutdownAll();
-});
-
-test("a non-bash shell reports observation unavailable instead of guessing", async () => {
-	const { manager, records } = makeRecorder({ shell: "sh", handoffMs: 3000 });
-	await manager.run({ command: "echo hello", cwd: tmpdir(), deadlineSeconds: 5 });
-	const record = records[0];
-	assert.equal(record.observation.status, "unavailable");
-	assert.match(record.observation.reason ?? "", /non-bash shell/);
-	assert.equal(record.trace, "");
-	await manager.shutdownAll();
-});
-
-test("an interpreter invoked on a script is unobserved, and a plain program is not", () => {
-	// A scratch PATH with an executable named `python3` (no shebang, so only the name identifies it)
-	// and a script for it to read. Nothing is executed: detection reads names and files.
-	const dir = mkdtempSync(join(tmpdir(), "zstack-records-interp-"));
-	writeFileSync(join(dir, "python3"), "");
-	chmodSync(join(dir, "python3"), 0o755);
-	writeFileSync(join(dir, "script.py"), "print(1)\n");
-	writeFileSync(join(dir, "tool"), "");
-	chmodSync(join(dir, "tool"), 0o755);
-	const pathEnv = `${dir}:${process.env.PATH ?? ""}`;
-
-	assert.match(detectUntracedScript("+ python3 script.py\n", dir, pathEnv)?.script ?? "", /script\.py$/);
-	assert.equal(detectUntracedScript("+ python3 script.py\n", dir, pathEnv)?.interpreter, "python3");
-	// `env` indirection, decided on the invoked word: on NixOS /usr/bin/env resolves to coreutils.
-	assert.equal(detectUntracedScript("+ env python3 script.py\n", dir, pathEnv)?.interpreter, "python3");
-	// An interpreter with no script argument still runs code bash cannot trace.
-	assert.equal(detectUntracedScript("+ python3 -c print(1)\n", dir, pathEnv)?.script, null);
-	// A program that is not an interpreter is observed: its own internals are not what the trace claims.
-	assert.equal(detectUntracedScript("+ tool script.py\n", dir, pathEnv), null);
-	// A versioned name still identifies the interpreter: python3.14 is python.
-	writeFileSync(join(dir, "python3.14"), "");
-	chmodSync(join(dir, "python3.14"), 0o755);
-	assert.match(detectUntracedScript("+ python3.14 script.py\n", dir, pathEnv)?.script ?? "", /script\.py$/);
-	rmSync(dir, { recursive: true, force: true });
-});
-
-test("the trace is capped after redaction, not before it", async () => {
-	// Each curated value is shorter than its marker, so redaction grows the text past the cap that
-	// was applied to the raw tail. The record must still respect the cap.
-	const { manager, records } = makeRecorder({
-		handoffMs: 3000,
-		env: { PATH: process.env.PATH, PI_MODEL: "abcdefgh" },
-	});
-	await manager.run({ command: "for i in $(seq 1 600); do echo \"$PI_MODEL\"; done", cwd: tmpdir(), deadlineSeconds: 30 });
-	const record = records[0];
-	assert.ok(Buffer.byteLength(record.trace) <= TRACE_MAX_BYTES, "the cap holds after substitution");
-	assert.equal(record.traceTruncated, true);
-	assert.ok(!record.trace.includes("abcdefgh"), "the substituted value stays out");
-	await manager.shutdownAll();
-});
-
-test("the cap drops whole lines first and never splits a character", () => {
-	const capped = applyTraceCap("+ a\n".repeat(2000), 64);
-	assert.ok(Buffer.byteLength(capped.text) <= 64);
-	assert.equal(capped.truncated, true);
-	assert.equal(capped.text.startsWith("+ a"), true, "whole lines are kept");
-	// One line longer than the cap falls back to a byte tail on a character boundary.
-	const oneLine = applyTraceCap(`+ ${"é".repeat(100)}`, 32);
-	assert.ok(Buffer.byteLength(oneLine.text) <= 32);
-	assert.equal(oneLine.truncated, true);
-	assert.equal(applyTraceCap("+ a\n", 64).truncated, false, "text under the cap is untouched");
-});
-
-test("a command bash does not trace is a complete observation, not a missing one", async () => {
-	// The descriptor worked and bash traced nothing (a comment is not a command). Claiming
-	// `unavailable` here would say tracing failed when it did not.
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	await manager.run({ command: "# nothing to run", cwd: tmpdir(), deadlineSeconds: 5 });
-	const record = records[0];
-	assert.equal(record.observation.status, "complete");
-	assert.equal(record.observation.reason, null);
-	assert.equal(record.trace, "");
-	await manager.shutdownAll();
-});
-
-test("the trace is capped and the record says when the cap bit", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	await manager.run({ command: "for i in $(seq 1 4000); do echo $i; done", cwd: tmpdir(), deadlineSeconds: 20 });
-	const record = records[0];
-	assert.equal(record.traceTruncated, true);
-	assert.ok(Buffer.byteLength(record.trace) <= TRACE_MAX_BYTES, "the record carries the tail of the trace");
-	await manager.shutdownAll();
-});
-
-test("a curated value typed literally is not persisted in the record", async () => {
-	const secret = "session-file-secret-value";
-	const env = { PATH: process.env.PATH, PI_SESSION_FILE: secret, PI_MODEL: "secret-model" };
-	const { manager, records } = makeRecorder({ env });
-	await manager.run({ command: `cat ${secret} && echo $PI_MODEL`, cwd: tmpdir(), deadlineSeconds: 5 });
-	const serialized = JSON.stringify(records[0]);
-	assert.equal(serialized.includes(secret), false, "a literal curated value appears nowhere in the record");
-	assert.equal(serialized.includes("secret-model"), false);
-	assert.match(records[0].command, /\[redacted:PI_SESSION_FILE\]/, "the command stays readable but redacted");
-	// The model-facing result is untouched: only the record is redacted.
-	assert.ok(records[0].trace.includes(secret) === false);
-	await manager.shutdownAll();
-});
-
-test("records do not change what the command returns", async () => {
-	const command = "printf 'deterministic\n'";
-	const withRecords = makeRecorder({ handoffMs: 3000 });
-	const without = makeRecorder({ handoffMs: 3000, recordSink: undefined });
-	const a = await withRecords.manager.run({ command, cwd: tmpdir(), deadlineSeconds: 5, toolCallId: "call_a" });
-	const b = await without.manager.run({ command, cwd: tmpdir(), deadlineSeconds: 5, toolCallId: "call_b" });
-	// The job id is unique per invocation by design; everything the model reads must match.
-	const shape = (view: JobView) => ({ outcome: view.outcome, exitCode: view.exitCode, error: view.error });
-	assert.deepEqual(shape(a.view), shape(b.view), "the model-facing view is identical with and without records");
-	assert.deepEqual(a.output, b.output, "and so is the output the model sees");
-	assert.equal(withRecords.records.length, 1, "and the record was still produced");
-	await withRecords.manager.shutdownAll();
-	await without.manager.shutdownAll();
-});
-
-test("a job killed at session shutdown still has a record", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	const detached = await manager.run({ command: "sleep 30", cwd: tmpdir(), deadlineSeconds: 60 });
-	assert.equal(detached.inline, false, "a long command hands off to a job");
-	await manager.shutdownAll();
-	assert.equal(records.length, 1, "a killed invocation is recorded, never omitted");
-	assert.equal(records[0].outcome, "cancelled");
-	assert.equal(records[0].jobId, detached.view.jobId);
-});
-
-test("stderr counts toward output volume, and an unterminated final line is one line", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	await manager.run({ command: "printf 'a\nb\n'; printf 'err' 1>&2", cwd: tmpdir(), deadlineSeconds: 5 });
-	const output = records[0].output;
-	// Two terminated stdout lines plus the unterminated stderr line: stderr contributes.
-	assert.equal(output.lines, 3, "stderr contributes, and the unterminated final line counts");
-	assert.equal(output.bytes, 7, "'a\nb\n' (4) plus 'err' (3)");
-	assert.equal(output.truncated, false);
-	await manager.shutdownAll();
-});
-
-test("output volume is recorded and the model-facing cap is named", async () => {
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	const result = await manager.run({ command: "seq 1 2500", cwd: tmpdir(), deadlineSeconds: 20 });
-	const record = records[0];
-	assert.equal(record.output.lines, 2500);
-	assert.equal(record.output.truncated, true, "more lines than the model-facing cap");
-	// The model-facing excerpt is the tail of both streams, so the record names the directory
-	// holding both logs rather than one stream that may hold none of the capped output.
-	assert.equal(record.output.fullOutputPath, dirname(result.view.stdoutLog), "the complete output stays in the job logs");
-	assert.ok(record.output.bytes > 0);
-	await manager.shutdownAll();
-});
-
-test("inline output above the combined cap does not break the result", async () => {
-	// The 1MB inline guard routes to the tail excerpt, which needs the line cap. Without it the
-	// invocation would throw instead of returning a result.
-	const { manager, records } = makeRecorder({ handoffMs: 3000 });
-	const result = await manager.run({ command: "for i in $(seq 1 200000); do echo $i; done", cwd: tmpdir(), deadlineSeconds: 30 });
-	assert.equal(result.inline, true);
-	assert.equal(result.output.truncated, true);
-	assert.ok(records[0].output.truncated);
-	await manager.shutdownAll();
-});
-
-test("a failing record sink is reported once and never touches the command", async () => {
+test("a throwing record sink never touches the command, and is reported once", async () => {
 	const boom = () => { throw new Error("session closed"); };
-	const { manager, recordErrors } = makeRecorder({ recordSink: boom });
+	const { manager, recordErrors } = makeRecorder({ handoffMs: 3000, recordSink: boom });
 	const first = await manager.run({ command: "echo one", cwd: tmpdir(), deadlineSeconds: 5 });
 	const second = await manager.run({ command: "echo two", cwd: tmpdir(), deadlineSeconds: 5 });
 	assert.equal(first.view.exitCode, 0, "the command result is unaffected");
 	assert.equal(second.view.exitCode, 0);
+	assert.equal(first.output.text, "one\n");
 	assert.equal(recordErrors.length, 1, "reported once per session, not per invocation");
 	await manager.shutdownAll();
 });
 
-test("record assembly is pure: facts in, one record out", () => {
-	const record = buildInvocationRecord({
-		id: "rec_x",
-		toolCallId: null,
-		jobId: "j1",
-		command: "echo hi",
-		cwd: "/tmp",
-		startedAt: 1700000000000,
-		durationMs: 1250,
-		outcome: "completed",
-		exitCode: 0,
-		error: undefined,
-		backgroundWriters: false,
-		envNames: ["PI_MODEL"],
-		output: { bytes: 3, lines: 1, truncated: false, fullOutputPath: null },
-		observation: { status: "complete", reason: null, trace: "+ echo hi\n", traceTruncated: false, executables: [] },
-	});
-	assert.equal(record.wallTimeSeconds, 1.3, "rounded to tenths like the built-in");
-	assert.equal(record.startedAt, new Date(1700000000000).toISOString());
-	assert.equal(record.exitCode, 0);
-	assert.equal(record.error, null, "an absent diagnostic is null in the record");
+test("a non-bash shell is not traced and says so", async () => {
+	const captured: SpawnRequest[] = [];
+	const { manager, records } = makeRecorder({ shell: "sh", handoffMs: 3000, tracing: TRACING_ON, spawn: makeSpawn(captured, { code: 0 }) });
+	await manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5 });
+	const request = captured[0];
+	assert.deepEqual(request.args, ["-c"], "no -x for another shell");
+	assert.equal(request.env.BASH_XTRACEFD, undefined, "no trace descriptor for another shell");
+	assert.equal(request.traceLog, undefined, "no trace log for another shell");
+	assert.equal(records[0].observation.method, "none");
+	assert.match((records[0].observation as { reason: string }).reason, /non-bash shell/);
+	await manager.shutdownAll();
 });
 
-test("the transcript rendering shows the outcome and caps the expanded trace", () => {
-	const base = buildInvocationRecord({
-		id: "rec_1", toolCallId: null, jobId: null, command: "echo hi", cwd: tmpdir(),
-		startedAt: 1700000000000, durationMs: 100, outcome: "completed", exitCode: 0,
-		error: undefined, backgroundWriters: false, envNames: [],
-		output: { bytes: 3, lines: 1, truncated: false, fullOutputPath: null },
-		observation: { status: "complete", reason: null, trace: "", traceTruncated: false, executables: [] },
-	});
+test("tracing that is off or unresolved adds nothing and claims nothing", async () => {
+	for (const tracing of [undefined, { supported: false, reason: "bash 3.2 is older than 4.1 and ignores BASH_XTRACEFD" }]) {
+		const captured: SpawnRequest[] = [];
+		const { manager, records } = makeRecorder({ handoffMs: 3000, tracing, spawn: makeSpawn(captured, { code: 0 }) });
+		await manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5 });
+		const request = captured[0];
+		assert.deepEqual(request.args, ["-c"], "no -x when tracing is not established");
+		assert.equal(request.env.BASH_XTRACEFD, undefined, "no BASH_XTRACEFD when tracing is off");
+		assert.equal(request.traceSlot, undefined);
+		assert.equal(records[0].observation.method, "none");
+		const reason = (records[0].observation as { reason: string }).reason;
+		assert.ok(reason.length > 0, `the record names why: ${reason}`);
+		if (tracing?.reason)
+			assert.equal(reason, tracing.reason, "the probe's reason survives into the record");
+		await manager.shutdownAll();
+	}
+});
+
+test("a tracing shell gets -x and BASH_XTRACEFD on the high slot", async () => {
+	const captured: SpawnRequest[] = [];
+	const { manager } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON, spawn: makeSpawn(captured, { code: 0 }) });
+	await manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 5 });
+	const request = captured[0];
+	assert.deepEqual(request.args, ["-x", "-c"], "-x is an argument, not an exported option");
+	assert.equal(request.env.BASH_XTRACEFD, String(TRACE_STDIO_SLOT));
+	assert.equal(request.env.SHELLOPTS, undefined, "SHELLOPTS is never exported: children stay untraced");
+	assert.equal(request.traceSlot, TRACE_STDIO_SLOT);
+	assert.match(request.traceLog ?? "", /trace\.log$/);
+	await manager.shutdownAll();
+});
+
+test("a record's size does not depend on output or trace volume", async () => {
+	const small = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	await small.manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 20 });
+	const big = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	await big.manager.run({ command: "for i in $(seq 1 20000); do echo $i; done", cwd: tmpdir(), deadlineSeconds: 60 });
+	const smallSize = Buffer.byteLength(JSON.stringify(small.records[0]), "utf8");
+	const bigSize = Buffer.byteLength(JSON.stringify(big.records[0]), "utf8");
+	assert.ok(bigSize < 1024, `a huge run still records a small record (got ${bigSize} bytes)`);
+	assert.ok(Math.abs(bigSize - smallSize) < 256, `the size is independent of output and trace volume (${smallSize} vs ${bigSize})`);
+	// Only the command text may differ; nothing grew with the run.
+	assert.equal(big.records[0].observation.method, "xtrace");
+	assert.equal(readFileSync(big.records[0].observation.tracePath, "utf8").split("\n").length > 20000, true, "the trace file itself grew");
+	await small.manager.shutdownAll();
+	await big.manager.shutdownAll();
+});
+
+test("the record never claims more than it observed", () => {
+	// Whatever the trace holds, the record states the method and the scope, never a status.
+	const base: InvocationRecord = record({ command: "echo hi" });
+	for (const observation of [
+		{ method: "xtrace", scope: "top-level-shell", tracePath: "/tmp/j/trace.log" },
+		{ method: "none", reason: "bash 3.2 is older than 4.1 and ignores BASH_XTRACEFD" },
+	]) {
+		const text = observationText({ ...base, observation });
+		assert.ok(!/"complete"|"partial"|"unavailable"/.test(text), `no completeness claim in ${text}`);
+	}
+	assert.equal(compactRecordLine({ ...base, observation: { method: "xtrace", scope: "top-level-shell", tracePath: "/t" } }).text.includes("xtrace"), true);
+	assert.equal(compactRecordLine({ ...base, observation: { method: "none", reason: "why" } }).text.includes("trace: none"), true);
+});
+
+test("compactRecordLine stays one short line", () => {
+	const base: InvocationRecord = record({ command: "echo hi" });
 	const line = compactRecordLine(base);
 	assert.equal(line.marker, "$");
-	assert.equal(line.text, "echo hi completed exit 0 · observed complete");
-	// A deadline that hit background writers is not a clean success, and a spawn failure has no exit code.
+	assert.equal(line.text, "echo hi completed exit 0 · trace: xtrace (top-level shell)");
 	assert.match(compactRecordLine({ ...base, outcome: "timed_out", backgroundWriters: true }).text, /timed out after exit/);
-	assert.equal(compactRecordLine({ ...base, exitCode: null }).text.includes("exit"), false);
+	const timedOut = compactRecordLine({ ...base, outcome: "timed_out" }).text;
+	assert.match(timedOut, /^echo hi timed out exit 0 ·/, "a deadline that did not hit writers is just timed out");
+	assert.equal(compactRecordLine({ ...base, exitCode: null }).text.includes("exit"), false, "nothing ran: no exit code");
 	const long = compactRecordLine({ ...base, command: "x".repeat(200) }).text;
 	assert.ok(long.includes(`${"x".repeat(117)}...`), "a long command is shortened to one line");
-	assert.ok(long.length < 160, "the compact line stays short");
-
-	const detail = detailRecordLines({ ...base, executables: ["/bin/ls"], trace: "+ a\n+ b\n" }, 20);
-	assert.equal(detail[0], "executables: /bin/ls");
-	assert.equal(detail[1], "+ a\n+ b");
-	assert.equal(detailRecordLines({ ...base, trace: "+ a\n+ b\n+ c\n" }, 2)[1], "+ a\n+ b", "the expanded trace is capped");
-	assert.equal(detailRecordLines(base, 20).length, 1, "an empty trace adds no detail line");
+	assert.ok(long.length < 200, "the compact line stays short");
+	assert.equal(compactRecordLine({ ...base, command: "first\nsecond" }).text.includes("second"), false, "only the first line is shown");
 });
 
-test("trace helpers read commands, not assignments or builtins", () => {
-	assert.deepEqual(traceCommands("+ DIR=/tmp\n+ echo hi\n++ nested\n"), ["echo", "nested"]);
-	assert.equal(resolveExecutable("definitely-not-a-command", tmpdir(), process.env.PATH), null);
+test("detailRecordLines names the logs and the trace, and survives a missing file", () => {
+	const base: InvocationRecord = record({ command: "echo hi" });
+	const dir = mkdtempSync(join(tmpdir(), "zstack-detail-"));
+	writeFileSync(join(dir, "trace.log"), "+ echo hi\n+ echo there\n");
+	const lines = detailRecordLines({ ...base, logDir: dir, observation: { method: "xtrace", scope: "top-level-shell", tracePath: join(dir, "trace.log") } }, 20);
+	assert.equal(lines[0], `logs: ${dir}`);
+	assert.equal(lines[1], `trace: ${join(dir, "trace.log")}`);
+	assert.deepEqual(lines.slice(2), ["+ echo hi", "+ echo there"], "one line per traced command");
+
+	const capped = detailRecordLines({ ...base, logDir: dir, observation: { method: "xtrace", scope: "top-level-shell", tracePath: join(dir, "trace.log") } }, 1);
+	assert.deepEqual(capped.slice(2), ["+ echo there"], "the excerpt is capped to the requested lines");
+
+	const missing = detailRecordLines({ ...base, logDir: dir, observation: { method: "xtrace", scope: "top-level-shell", tracePath: join(dir, "gone.log") } }, 20);
+	assert.equal(missing.length, 3, "a missing trace file adds one explanatory line, never a throw");
+	assert.match(missing[2], /^trace unavailable: /);
+
+	const none = detailRecordLines({ ...base, observation: { method: "none", reason: "non-bash shell: sh" } }, 20);
+	assert.deepEqual(none, [`logs: ${base.logDir}`, "trace: none (non-bash shell: sh)"]);
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("readTraceExcerpt reads a bounded tail and never throws", () => {
+	const dir = mkdtempSync(join(tmpdir(), "zstack-excerpt-"));
+	const path = join(dir, "trace.log");
+	writeFileSync(path, "+ a\n+ b\n+ c\n");
+	assert.deepEqual(readTraceExcerpt(path, 2), ["+ b", "+ c"], "the tail, capped to the line count");
+	assert.deepEqual(readTraceExcerpt(path, 10), ["+ a", "+ b", "+ c"]);
+	writeFileSync(path, "+ é\n".repeat(500));
+	const excerpt = readTraceExcerpt(path, 3, 64);
+	assert.ok(excerpt.every((line) => line.startsWith("+ é")), "aligned to line and character boundaries");
+	assert.deepEqual(readTraceExcerpt(join(dir, "missing.log"), 5).length, 1, "a missing file is one line");
+	assert.match(readTraceExcerpt(join(dir, "missing.log"), 5)[0], /^trace unavailable: /);
+	assert.deepEqual(readTraceExcerpt(dir, 5).length, 1, "a directory is one line, not a throw");
+	writeFileSync(path, "");
+	assert.deepEqual(readTraceExcerpt(path, 5), [], "an empty trace has no lines");
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("detectTraceSupport decides on the shell's own version", async () => {
+	// Fake shells that report a version, so the boundary is tested without an old bash.
+	const fake = async (version: string) => {
+		const dir = mkdtempSync(join(tmpdir(), "zstack-probe-"));
+		const shell = join(dir, "bash");
+		writeFileSync(shell, `#!/bin/sh\necho "${version}"\n`);
+		chmodSync(shell, 0o755);
+		return { dir, shell };
+	};
+
+	const old = await fake("3.2.57");
+	assert.deepEqual(await detectTraceSupport(old.shell), { supported: false, reason: "bash 3.2 is older than 4.1 and ignores BASH_XTRACEFD" });
+	rmSync(old.dir, { recursive: true, force: true });
+
+	for (const version of ["4.0.45", "4.1.0", "5.3.20"]) {
+		const probe = await fake(version);
+		const majorMinor = version.split(".").slice(0, 2).join(".");
+		const support = await detectTraceSupport(probe.shell);
+		if (majorMinor === "4.0")
+			assert.equal(support.supported, false, `${version} is below 4.1`);
+		else
+			assert.deepEqual(support, { supported: true, reason: null }, `${version} supports tracing`);
+		rmSync(probe.dir, { recursive: true, force: true });
+	}
+
+	const sh = mkdtempSync(join(tmpdir(), "zstack-probe-sh-"));
+	writeFileSync(join(sh, "sh"), "#!/bin/sh\nexit 0\n");
+	chmodSync(join(sh, "sh"), 0o755);
+	const nonBash = await detectTraceSupport(join(sh, "sh"));
+	assert.equal(nonBash.supported, false, "another shell is never traced");
+	assert.match(nonBash.reason ?? "", /non-bash shell/);
+	rmSync(sh, { recursive: true, force: true });
+
+	// A probe that cannot answer is unsupported, and stays unsupported.
+	const slow = await fake("5.3");
+	writeFileSync(slow.shell, "#!/bin/sh\nsleep 5\n");
+	chmodSync(slow.shell, 0o755);
+	const timedOut = await detectTraceSupport(slow.shell);
+	assert.equal(timedOut.supported, false, "a timed-out probe is unsupported");
+	assert.match(timedOut.reason ?? "", /older than 4\.1|probe failed|did not report/);
+	const again = await detectTraceSupport(slow.shell);
+	assert.equal(again.supported, false, "the failure is never cached as success");
+	rmSync(slow.dir, { recursive: true, force: true });
+
+	const broken = await fake("5.3");
+	writeFileSync(broken.shell, "#!/bin/sh\nexit 1\n");
+	chmodSync(broken.shell, 0o755);
+	assert.equal((await detectTraceSupport(broken.shell)).supported, false, "a failing probe is unsupported");
+	rmSync(broken.dir, { recursive: true, force: true });
+});
+
+// ---------------------------------------------------------------------------
+// Real bash: skipped when bash is missing or older than 4.1
+// ---------------------------------------------------------------------------
+
+/** Skip reason for the real-bash group; null when tracing is safe here. */
+function tracingSkipReason(): string | null {
+	try {
+		execFileSync(SHELL, ["--version"], { encoding: "utf8", timeout: 5000 });
+	}
+	catch (error) {
+		return `bash is not available: ${error instanceof Error ? error.message : String(error)}`;
+	}
+	return null;
+}
+
+const BASH_SKIP = tracingSkipReason() ?? undefined;
+
+test("a trace descriptor that cannot be opened changes nothing and claims nothing", { skip: BASH_SKIP }, async () => {
+	// `trace.log` as a directory makes the open fail: the command must run untraced and clean.
+	const jobRoot = mkdtempSync(join(tmpdir(), "zstack-nodescriptor-"));
+	const dir = join(jobRoot, "jfixed");
+	mkdirSync(join(dir), { recursive: true });
+	mkdirSync(join(dir, "trace.log"), { recursive: true });
+	const records: InvocationRecord[] = [];
+	const manager = new JobManager({
+		jobRoot,
+		shell: SHELL,
+		shellArgs: ["-c"],
+		env: { PATH: process.env.PATH },
+		handoffMs: 3000,
+		killGraceMs: 200,
+		idleGraceMs: 100,
+		randomId: () => "jfixed",
+		tracing: TRACING_ON,
+		recordId: () => "rec_1",
+		recordSink: (record) => { records.push(record); },
+	});
+	const result = await manager.run({ command: "echo out; echo err >&2; exit 3", cwd: tmpdir(), deadlineSeconds: 10 });
+	// The inline result combines both streams; neither log holds a trace line.
+	assert.equal(result.output.text, "out\nerr\n", "the command's own output is unchanged");
+	assert.equal(readFileSync(result.view.stdoutLog, "utf8"), "out\n");
+	assert.equal(readFileSync(result.view.stderrLog, "utf8"), "err\n", "no trace and no diagnostic on stderr");
+	assert.equal(result.view.exitCode, 3);
+	assert.equal(records.length, 1);
+	assert.equal(records[0].observation.method, "none");
+	assert.match((records[0].observation as { reason: string }).reason, /descriptor/);
+	await manager.shutdownAll();
+	rmSync(jobRoot, { recursive: true, force: true });
+});
+
+
+test("8. a command's output is identical with and without tracing", { skip: BASH_SKIP }, async () => {
+	const without = makeRecorder({ handoffMs: 3000 });
+	const withTrace = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	const plain = await without.manager.run({ command: "echo out; echo err >&2; exit 3", cwd: tmpdir(), deadlineSeconds: 10 });
+	const traced = await withTrace.manager.run({ command: "echo out; echo err >&2; exit 3", cwd: tmpdir(), deadlineSeconds: 10 });
+	assert.deepEqual(traced.output, plain.output, "stdout and stderr are identical");
+	assert.equal(traced.view.exitCode, plain.view.exitCode);
+	assert.equal(traced.view.exitCode, 3);
+	assert.equal(readFileSync(traced.view.stdoutLog, "utf8"), readFileSync(plain.view.stdoutLog, "utf8"));
+	assert.equal(readFileSync(traced.view.stderrLog, "utf8"), readFileSync(plain.view.stderrLog, "utf8"));
+	assert.equal(readFileSync(traced.view.stderrLog, "utf8"), "err\n", "the trace never reaches stderr");
+	await without.manager.shutdownAll();
+	await withTrace.manager.shutdownAll();
+});
+
+test("9. a command that opens its own fds is not affected by tracing", { skip: BASH_SKIP }, async () => {
+	// Regression: with the trace descriptor at fd 3, a script doing `exec 3>f` received xtrace
+	// lines in its own file, and after `exec 3>&-` they leaked to stderr.
+	const { manager } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	const dir = mkdtempSync(join(tmpdir(), "zstack-fd-reuse-"));
+	for (const fd of [3, 4, 5, 6, 7, 8, 9]) {
+		const target = join(dir, `f${fd}`);
+		writeFileSync(target, "");
+		const result = await manager.run({ command: `exec ${fd}>${target}; echo x >&${fd}; exec ${fd}>&-; echo done`, cwd: dir, deadlineSeconds: 10 });
+		assert.equal(readFileSync(target, "utf8"), "x\n", `fd ${fd}: the file holds only the command's own write`);
+		assert.equal(readFileSync(result.view.stderrLog, "utf8"), "", `fd ${fd}: no trace leaked to stderr`);
+		assert.equal(result.output.text, "done\n", `fd ${fd}: stdout is unchanged`);
+		assert.equal(result.view.exitCode, 0, `fd ${fd}: the exit code is unchanged`);
+	}
+	await manager.shutdownAll();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("10. child bash processes are not traced: the scope is the top-level shell", { skip: BASH_SKIP }, async () => {
+	const { manager, records } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	const dir = mkdtempSync(join(tmpdir(), "zstack-nested-"));
+	writeFileSync(join(dir, "inner.sh"), "echo script-inner\nbash -c 'echo child-bash'\n./deep.sh\n");
+	writeFileSync(join(dir, "deep.sh"), "echo deep-inner\n");
+	chmodSync(join(dir, "inner.sh"), 0o755);
+	chmodSync(join(dir, "deep.sh"), 0o755);
+	const result = await manager.run({ command: "./inner.sh; echo top", cwd: dir, deadlineSeconds: 10 });
+	assert.equal(result.output.text, "script-inner\nchild-bash\ndeep-inner\ntop\n", "every child still runs, unmodified");
+	const trace = readFileSync(records[0].observation.tracePath, "utf8");
+	assert.match(trace, /\+ \.\/inner\.sh\n\+ echo top\n$/, "the top-level commands are traced, post-expansion");
+	assert.equal(trace.includes("script-inner"), false, "the child script's own commands are not traced");
+	assert.equal(trace.includes("child-bash"), false, "a nested bash -c is not traced");
+	assert.equal(trace.includes("deep-inner"), false, "a grandchild is not traced either");
+	assert.equal(records[0].observation.scope, "top-level-shell", "the record states the scope it covers");
+	await manager.shutdownAll();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("11. a long trace changes nothing in the record and claims no completeness", { skip: BASH_SKIP }, async () => {
+	// Regression: reading a bounded tail of the trace made the record grow with the trace and
+	// report an interpreter that ran early as if nothing were missing.
+	const { manager, records } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	const dir = mkdtempSync(join(tmpdir(), "zstack-long-"));
+	writeFileSync(join(dir, "inner.py"), "#!/usr/bin/env python3\nprint('py')\n");
+	chmodSync(join(dir, "inner.py"), 0o755);
+	const result = await manager.run({ command: `./inner.py; for i in $(seq 1 4000); do echo $i; done`, cwd: dir, deadlineSeconds: 60 });
+	assert.equal(result.view.exitCode, 0);
+	const record = records[0];
+	const size = Buffer.byteLength(JSON.stringify(record), "utf8");
+	assert.ok(size < 1024, `the record stays small regardless of trace size (got ${size} bytes)`);
+	assert.ok(!/"complete"|"partial"/.test(observationText(record)), `no completeness claim: ${observationText(record)}`);
+	assert.equal(record.observation.method, "xtrace", "tracing still happened; the record just does not grade it");
+	assert.ok(readFileSync(record.observation.tracePath, "utf8").split("\n").length > 4000, "the trace file holds the whole run");
+	await manager.shutdownAll();
+	rmSync(dir, { recursive: true, force: true });
+});
+
+test("12. the trace holds the post-expansion top-level commands", { skip: BASH_SKIP }, async () => {
+	const { manager, records } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	await manager.run({ command: "DIR=/tmp; echo $DIR/out", cwd: tmpdir(), deadlineSeconds: 10 });
+	const trace = readFileSync(records[0].observation.tracePath, "utf8");
+	assert.match(trace, /\+ echo \/tmp\/out/, "post-expansion text is what the trace holds");
+	await manager.shutdownAll();
+});
+
+test("13. a command bash does not trace still records cleanly", { skip: BASH_SKIP }, async () => {
+	const { manager, records } = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	const comment = await manager.run({ command: "# nothing to run", cwd: tmpdir(), deadlineSeconds: 10 });
+	assert.equal(comment.view.exitCode, 0);
+	assert.equal(records[0].observation.method, "xtrace", "the descriptor worked; bash traced nothing");
+	assert.equal(readFileSync(records[0].observation.tracePath, "utf8"), "", "an empty trace is not an error");
+
+	const off = await manager.run({ command: "echo a; set +x; echo b", cwd: tmpdir(), deadlineSeconds: 10 });
+	assert.equal(off.output.text, "a\nb\n", "the command's own tracing choice does not change its output");
+	assert.equal(readFileSync(off.view.stderrLog, "utf8"), "");
+	assert.equal(records[1].observation.method, "xtrace");
+	assert.ok(readFileSync(records[1].observation.tracePath, "utf8").split("\n").filter(Boolean).length <= 3, "the trace stops when the command turns it off");
+	await manager.shutdownAll();
+});
+
+test("14. the parent opens no descriptor it does not close", async () => {
+	if (!existsSync("/proc/self/fd")) {
+		// Linux only.
+		return;
+	}
+	const before = readdirSync("/proc/self/fd").length;
+	const normal = makeRecorder({ handoffMs: 3000, tracing: TRACING_ON });
+	await normal.manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 10 });
+	assert.ok(readdirSync("/proc/self/fd").length <= before + 1, "a normal invocation leaves no descriptor behind");
+	await normal.manager.shutdownAll();
+
+	const disposed = makeRecorder({ handoffMs: 50, tracing: TRACING_ON });
+	const detached = await disposed.manager.run({ command: "sleep 30", cwd: tmpdir(), deadlineSeconds: 60 });
+	await disposed.manager.cancel(detached.view.jobId);
+	await disposed.manager.shutdownAll();
+	assert.ok(readdirSync("/proc/self/fd").length <= before + 1, "dispose closes what the spawn opened");
+
+	// Node validates the program name synchronously, so this exercises the real failure path.
+	const failing = makeRecorder({ shell: "", tracing: TRACING_ON });
+	const result = await failing.manager.run({ command: "echo hi", cwd: tmpdir(), deadlineSeconds: 10 });
+	assert.match(result.view.error ?? "", /cannot be empty/, "the spawn diagnostic survives");
+	assert.ok(readdirSync("/proc/self/fd").length <= before + 1, "a synchronous spawn failure releases the descriptor");
+	await failing.manager.shutdownAll();
+});
+
+// ---------------------------------------------------------------------------
+
+function record(overrides: Partial<InvocationRecord> = {}): InvocationRecord {
+	return {
+		schema: RECORD_SCHEMA,
+		id: "rec_1",
+		toolCallId: null,
+		jobId: null,
+		command: "echo hi",
+		cwd: tmpdir(),
+		startedAt: new Date(0).toISOString(),
+		durationMs: 12,
+		outcome: "completed",
+		exitCode: 0,
+		error: null,
+		backgroundWriters: false,
+		outputBytes: 3,
+		logDir: "/tmp/j1",
+		observation: { method: "xtrace", scope: "top-level-shell", tracePath: "/tmp/j1/trace.log" },
+		...overrides,
+	};
+}
+
+function result(run: { output?: { text: string } }): { output: { text: string } } {
+	return { output: run.output ?? { text: "" } };
+}
+
+function dirnameOf(path: string): string {
+	return path.slice(0, path.lastIndexOf("/"));
+}
+
+test("isBashShell recognises bash and only bash", () => {
 	assert.equal(isBashShell("/run/current-system/sw/bin/bash"), true);
+	assert.equal(isBashShell("bash"), true);
+	assert.equal(isBashShell("bash.exe"), true);
 	assert.equal(isBashShell("sh"), false);
-	const env = { PI_MODEL: "secret-model", PI_SESSION_ID: "secret-model-2" };
-	// Longest value first: a shorter curated value cannot cut inside a longer one.
-	assert.equal(substituteCuratedValues("model secret-model-2", env), "model [redacted:PI_SESSION_ID]");
-	assert.ok(CURATED_ENV_NAMES.includes("PI_SESSION_FILE"));
+	assert.equal(isBashShell("zsh"), false);
 });

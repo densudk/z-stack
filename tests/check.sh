@@ -18,13 +18,10 @@ bash_only = Path('extensions/bash-only')
 for module in ['index.ts', 'tool.ts', 'jobs.ts', 'mcp.ts', 'shapes.ts', 'records.ts']:
     assert (bash_only / module).is_file(), module
 assert not Path('agents').exists()
-# Criterion 3: the curated variables are named in the tool guidance, so the model knows they exist.
-# `tool.ts` imports Pi types, so the guidance is checked statically rather than by unit test.
+# Issue #4 criterion 3: the session variables are named in the tool guidance, so the model
+# knows they exist. `tool.ts` imports Pi types, so this is checked statically.
 tool = (bash_only / 'tool.ts').read_text()
-curated = (bash_only / 'records.ts').read_text().split('CURATED_ENV_NAMES: readonly string[] = [', 1)[1].split(']', 1)[0]
-names = re.findall(r'"(PI_[A-Z_]+)"', curated)
-assert len(names) >= 5, names
-for name in names:
+for name in ['PI_SESSION_ID', 'PI_SESSION_FILE', 'PI_PROVIDER', 'PI_MODEL', 'PI_REASONING_LEVEL']:
     assert name in tool, f'{name} is not surfaced in the tool guidance'
 # jobs.ts, shapes.ts and records.ts stay Pi-free so the tests import them under `node --test`.
 for module in ['jobs.ts', 'shapes.ts', 'records.ts']:

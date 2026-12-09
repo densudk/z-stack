@@ -392,12 +392,24 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	check("H", "no other custom entry type appears", entries.every((entry) => entry.type !== "custom" || entry.customType === "zstack-invocation" || entry.customType === "zstack-job"), "");
 
 	const inline = records.find((record) => record.command === "echo probe-inline-ok");
-	check("H", "inline record carries command, cwd, outcome, exit code, and trace",
+	check("H", "inline record carries command, cwd, outcome, and exit code",
 		Boolean(inline) && inline.schema === 1 && inline.outcome === "completed" && inline.exitCode === 0
-			&& inline.jobId === null && /\+ echo probe-inline-ok/.test(inline.trace) && inline.observation.status === "complete",
+			&& inline.jobId === null && typeof inline.cwd === "string" && !Number.isNaN(Date.parse(inline.startedAt)),
+		JSON.stringify(inline ?? null));
+	check("H", "the record points at a trace file that holds the command",
+		Boolean(inline) && inline.observation?.method === "xtrace" && inline.observation.scope === "top-level-shell"
+			&& existsSync(inline.observation.tracePath)
+			&& readFileSync(inline.observation.tracePath, "utf8").includes("+ echo probe-inline-ok"),
 		JSON.stringify(inline?.observation ?? null));
-	check("H", "record output volume matches the run", Boolean(inline) && inline.output.bytes > 0 && inline.output.lines >= 1, JSON.stringify(inline?.output ?? null));
-	check("H", "record resolves executables, not builtins", Boolean(inline) && inline.executables.length === 0, JSON.stringify(inline?.executables ?? null));
+	check("H", "the trace lives beside the other job logs",
+		Boolean(inline) && inline.observation?.tracePath === join(inline.logDir, "trace.log")
+			&& existsSync(join(inline.logDir, "stdout.log")) && existsSync(join(inline.logDir, "stderr.log")),
+		JSON.stringify(inline?.logDir ?? null));
+	check("H", "record output volume matches the run", Boolean(inline) && inline.outputBytes > 0, String(inline?.outputBytes));
+	check("H", "the record is fixed-size and claims no completeness",
+		records.every((record) => Buffer.byteLength(JSON.stringify(record), "utf8") < 2048
+			&& !/"complete"|"partial"|"unavailable"/.test(JSON.stringify(record.observation ?? {}))),
+		JSON.stringify(records.map((record) => Buffer.byteLength(JSON.stringify(record), "utf8"))));
 
 	const nonzero = records.find((record) => record.command === "exit 3");
 	check("H", "nonzero exit is recorded with its code", Boolean(nonzero) && nonzero.exitCode === 3 && nonzero.outcome === "completed", JSON.stringify(nonzero?.exitCode ?? null));
@@ -408,12 +420,19 @@ const workflowPrompt = "Create a file notes.txt in the current directory contain
 	const timedOut = records.find((record) => record.command.includes("partial-before-deadline"));
 	check("H", "a deadline is recorded as timed_out", Boolean(timedOut) && timedOut.outcome === "timed_out", JSON.stringify(timedOut?.outcome ?? null));
 
+	// The command is verbatim: nothing is substituted out of it, so no redaction marker appears.
 	const serialized = JSON.stringify(records);
-	check("H", "curated env names are recorded, values are not",
-		records.some((record) => record.envNames.includes("PI_SESSION_FILE")) && !serialized.includes(sessionFile), "");
-	check("H", "records stay out of the provider context", !payloadText(session.payloadFile).includes("+ echo probe-inline-ok"), "");
-	check("H", "the trace never reaches stderr or stdout",
-		!serialized.includes("BASH_XTRACEFD"), "");
+	check("H", "the command is recorded verbatim, with no redaction markers",
+		!serialized.includes("[redacted:"), "");
+	// The record is extension data: neither its ids nor its entry type reach the provider.
+	const payload = payloadText(session.payloadFile);
+	const recordIds = records.map((record) => record.id).filter((id) => typeof id === "string" && id !== "");
+	check("H", "records stay out of the provider context",
+		recordIds.length > 0 && recordIds.every((id) => !payload.includes(id)) && !payload.includes("zstack-invocation"),
+		`${recordIds.length} record ids checked`);
+	// The trace lives in its own file; the session JSONL never carries trace text.
+	check("H", "the session file holds no trace text",
+		!readFileSync(sessionFile, "utf8").includes("+ echo probe-inline-ok"), "");
 }
 
 // ---------------------------------------------------------------------------

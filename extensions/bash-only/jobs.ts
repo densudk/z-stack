@@ -2,8 +2,9 @@
  * JobManager: detached command execution with an absolute deadline, per-job log
  * files, and job operations (status/output/watch/cancel) for the bash-only beta.
  *
- * Every invocation also produces one finalized invocation record (see `records.ts`),
- * handed to an injected record sink so this module stays Pi-free.
+ * Every invocation also produces one finalized invocation record (see `records.ts`): a
+ * fixed-size set of facts pointing at the job's trace file, handed to an injected record
+ * sink so this module stays Pi-free.
  *
  * Node-only: no Pi imports, so `tests/jobs/` can import and drive it directly.
  * Injectable `spawn`, `now`, and `randomId` keep scenario tests deterministic;
@@ -11,8 +12,9 @@
  * Keep it free of TypeScript features Node's type stripping cannot erase.
  */
 
-import { spawn, spawnSync } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
+import { promisify } from "node:util";
 import { createWriteStream, mkdirSync, openSync, readSync, statSync, closeSync, type WriteStream } from "node:fs";
 import type { Readable } from "node:stream";
 
@@ -32,17 +34,58 @@ import {
 	type OutputStream,
 } from "./shapes.ts";
 import {
-	CURATED_ENV_NAMES,
-	buildInvocationRecord,
+	RECORD_SCHEMA,
 	isBashShell,
-	observe,
-	substituteCuratedValues,
-	type InvocationRecordOutput,
+	type InvocationRecord,
+	type RecordObservation,
 	type RecordOutcome,
 } from "./records.ts";
 
-/** Names the shell runs itself, by shell and args, so the probe runs once per process. */
-const builtinNamesByShell = new Map<string, ReadonlySet<string>>();
+const execFileAsync = promisify(execFile);
+
+/** Whether this shell can be traced, and why it cannot when it cannot. */
+export interface TraceSupport {
+	supported: boolean;
+	/** Why tracing is unavailable; null when it is supported. */
+	reason: string | null;
+}
+
+/** Version probes by shell and args, so each shell is probed once per process. */
+const traceSupportByShell = new Map<string, Promise<TraceSupport>>();
+
+/**
+ * Resolve whether this shell can be traced: bash 4.1 and newer, decided by asking the shell
+ * for its own version. Async with a 2s timeout, never on the settle path. A failed or timed-out
+ * probe means unsupported, and that failure is cached as unsupported — never as supported.
+ */
+export function detectTraceSupport(shell: string, shellArgs: readonly string[] = ["-c"]): Promise<TraceSupport> {
+	const key = `${shell}\u0000${shellArgs.join("\u0000")}`;
+	const cached = traceSupportByShell.get(key);
+	if (cached)
+		return cached;
+	const probe = (async (): Promise<TraceSupport> => {
+		if (!isBashShell(shell))
+			return { supported: false, reason: `non-bash shell: ${shell}` };
+		// Tracing variables are stripped so the probe cannot trace itself into nowhere.
+		const env = { ...process.env };
+		delete env.SHELLOPTS;
+		delete env.BASH_XTRACEFD;
+		try {
+			const { stdout } = await execFileAsync(shell, [...shellArgs, 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'], { encoding: "utf8", timeout: 2000, env });
+			const [major, minor] = (stdout ?? "").trim().split(".").map(Number);
+			if (!Number.isFinite(major) || !Number.isFinite(minor))
+				return { supported: false, reason: "the shell did not report a bash version" };
+			if (major < 4 || (major === 4 && minor < 1))
+				return { supported: false, reason: `bash ${major}.${minor} is older than 4.1 and ignores BASH_XTRACEFD` };
+			return { supported: true, reason: null };
+		}
+		catch (error) {
+			return { supported: false, reason: `the bash version probe failed: ${error instanceof Error ? error.message : String(error)}` };
+		}
+	})();
+	traceSupportByShell.set(key, probe);
+	return probe;
+}
 
 /** A spawned command, as seen by the job manager. Inject a fake in tests. */
 export interface SpawnedCommand {
@@ -83,6 +126,11 @@ export interface JobManagerOptions {
 	shellArgs: string[];
 	/** Child environment, including the PI_* session variables the built-in exposes. May be a factory resolved per run. */
 	env: Record<string, string | undefined> | (() => Record<string, string | undefined>);
+	/**
+	 * Whether this shell can be traced, resolved once per session by `index.ts`. Undefined is
+	 * treated as disabled: tracing is never guessed.
+	 */
+	tracing?: TraceSupport;
 	/** Handoff window in ms; a command finishing within it returns inline. */
 	handoffMs?: number;
 	/** SIGKILL grace after SIGTERM. */
@@ -95,7 +143,7 @@ export interface JobManagerOptions {
 	/** Called once per natural terminal transition (completion or deadline), never on cancel/shutdown. */
 	onNaturalTerminal?: (view: JobView) => void;
 	/** Receives one finalized record per invocation. `index.ts` wires `pi.appendEntry()`; a throwing sink never affects the command. */
-	recordSink?: (record: ReturnType<typeof buildInvocationRecord>) => void;
+	recordSink?: (record: InvocationRecord) => void;
 	/** Called once when the record sink fails, so the failure can be surfaced once per session. */
 	onRecordError?: (error: unknown) => void;
 	/** Record id generator, injectable for deterministic tests. */
@@ -169,18 +217,34 @@ export function createDefaultSpawn(): SpawnFn {
 		const stderrStream: WriteStream = createWriteStream(request.stderrLog);
 		stdoutStream.on("error", () => { });
 		stderrStream.on("error", () => { });
-		// Tracing: hand the child a descriptor for its trace log at a stdio slot that is never
-		// stderr, so command output is unaffected. Failing to open it costs observation only.
+		// Tracing: a descriptor for the trace log at a stdio slot that is never stderr and that
+		// scripts do not reuse. Failing to open it costs observation only. The array must be dense
+		// up to the slot: node reads a hole as "not passed", which would leave BASH_XTRACEFD at a
+		// closed descriptor and bash would write its trace to stderr.
 		let traceFd: number | undefined;
 		const stdio: Array<"ignore" | "pipe" | number> = ["ignore", "pipe", "pipe"];
 		if (request.traceLog !== undefined && request.traceSlot !== undefined) {
 			try {
 				traceFd = openSync(request.traceLog, "a");
+				for (let slot = stdio.length; slot < request.traceSlot; slot++)
+					stdio.push("ignore");
 				stdio[request.traceSlot] = traceFd;
 			}
 			catch {
 				traceFd = undefined;
 			}
+		}
+		// A descriptor that could not be opened means no tracing at all: `bash -x` without
+		// BASH_XTRACEFD writes its trace to stderr, and the variable alone makes bash complain
+		// there. Both are dropped, so a failed descriptor can never touch command output.
+		let env = request.env;
+		let args = request.args;
+		if (traceFd === undefined && request.traceSlot !== undefined) {
+			env = { ...env };
+			delete env.BASH_XTRACEFD;
+			// `-x` is always the first argument when tracing was requested (see JobManager).
+			if (args[0] === "-x")
+				args = args.slice(1);
 		}
 		// The child holds its own descriptor; closing ours releases the parent's copy. Declared
 		// before the spawn so the synchronous failure path can release it too.
@@ -198,10 +262,10 @@ export function createDefaultSpawn(): SpawnFn {
 		};
 		let child;
 		try {
-			child = spawn(request.shell, [...request.args, request.command], {
+			child = spawn(request.shell, [...args, request.command], {
 				cwd: request.cwd,
 				detached: process.platform !== "win32",
-				env: request.env,
+				env,
 				stdio,
 				windowsHide: true,
 			});
@@ -264,10 +328,6 @@ interface Job {
 	stdoutLog: string;
 	stderrLog: string;
 	traceLog: string;
-	/** Child environment as spawned: resolves executables and supplies curated values for the record. */
-	env: Record<string, string | undefined>;
-	/** Which curated environment variables were present for this invocation. */
-	envNames: string[];
 	/** Set once the spawn placed the trace descriptor in the child's stdio. */
 	traceEstablished: boolean;
 	/** True when the deadline hit after the shell had already exited. */
@@ -296,14 +356,8 @@ interface Job {
 	combined: Buffer[];
 	combinedBytes: number;
 	combinedOverflow: boolean;
-	/** Bytes and newlines observed per stream, for the record's output counts. */
-	stdoutObserved: number;
-	stderrObserved: number;
-	stdoutNewlines: number;
-	stderrNewlines: number;
-	/** Last byte of the last chunk per stream, for the unterminated-final-line case. */
-	stdoutLastByte: number;
-	stderrLastByte: number;
+	/** stdout + stderr bytes observed, for the record. Bounded: one number, not a trace. */
+	outputBytes: number;
 	settledPromise: Promise<JobView>;
 	settle: (view: JobView) => void;
 	handoffTimer?: NodeJS.Timeout;
@@ -358,75 +412,6 @@ export function readLogSlice(path: string, fromByte: number, maxBytes: number): 
 	}
 	const text = buffer.subarray(0, end).toString("utf8");
 	return { text, nextCursor: from + end, size, hasMore: from + end < size };
-}
-
-/** Newlines in a chunk, for the record's output line count. */
-function countNewlines(chunk: Buffer): number {
-	let count = 0;
-	for (let index = 0; index < chunk.length; index++) {
-		if (chunk[index] === 0x0a)
-			count += 1;
-	}
-	return count;
-}
-
-/** Newlines in a byte range of a log, for output the manager never observed (an injected spawn that writes the file itself). */
-function countNewlinesInRange(path: string, from: number, to: number): number {
-	const length = Math.max(0, to - from);
-	if (length === 0)
-		return 0;
-	let count = 0;
-	const fd = openSync(path, "r");
-	try {
-		const buffer = Buffer.alloc(Math.min(length, 64 * 1024));
-		let offset = from;
-		while (offset < to) {
-			const bytesRead = readSync(fd, buffer, 0, Math.min(buffer.length, to - offset), offset);
-			if (bytesRead <= 0)
-				break;
-			count += countNewlines(buffer.subarray(0, bytesRead));
-			offset += bytesRead;
-		}
-	}
-	catch {
-		// An unreadable range contributes nothing.
-	}
-	finally {
-		closeSync(fd);
-	}
-	return count;
-}
-
-/**
- * Lines for one stream: newlines counted while streaming, newlines in a log range the manager
- * never saw, and a final line with no newline. Counting from observed bytes keeps the record
- * honest while the log stream is still flushing.
- */
-function streamLines(log: string, streamedBytes: number, streamedNewlines: number, totalBytes: number, lastByte: number): number {
-	if (totalBytes === 0)
-		return streamedNewlines;
-	const gap = countNewlinesInRange(log, streamedBytes, totalBytes);
-	// The log is authoritative once it reaches past what was observed; otherwise the last byte
-	// seen on the stream decides, because the log may still be catching up.
-	const terminated = totalBytes > streamedBytes ? endsWithNewline(log, totalBytes) : lastByte === 0x0a;
-	return streamedNewlines + gap + (terminated ? 0 : 1);
-}
-
-/** Whether a log's last byte is a newline. An empty log counts as terminated, so it adds no line. */
-function endsWithNewline(path: string, size: number): boolean {
-	if (size <= 0)
-		return true;
-	const fd = openSync(path, "r");
-	try {
-		const buffer = Buffer.alloc(1);
-		return readSync(fd, buffer, 0, 1, size - 1) === 1 && buffer[0] === 0x0a;
-	}
-	catch {
-		return true;
-	}
-	finally {
-		closeSync(fd);
-	}
 }
 
 export function logSize(path: string): number {
@@ -639,8 +624,6 @@ export class JobManager {
 			stdoutLog: `${dir}/stdout.log`,
 			stderrLog: `${dir}/stderr.log`,
 			traceLog: `${dir}/trace.log`,
-			env: {},
-			envNames: [],
 			traceEstablished: false,
 			backgroundWriters: false,
 			toolCallId: params.toolCallId,
@@ -661,12 +644,7 @@ export class JobManager {
 			combined: [],
 			combinedBytes: 0,
 			combinedOverflow: false,
-			stdoutObserved: 0,
-			stderrObserved: 0,
-			stdoutNewlines: 0,
-			stderrNewlines: 0,
-			stdoutLastByte: 0,
-			stderrLastByte: 0,
+			outputBytes: 0,
 			settledPromise,
 			settle: resolveSettle,
 		};
@@ -682,19 +660,18 @@ export class JobManager {
 			this.#killGroup(job);
 		}, Math.max(0, job.deadlineAt - this.#now()));
 		const env = typeof this.#options.env === "function" ? this.#options.env() : this.#options.env;
-		// Tracing is bash-specific. SHELLOPTS makes bash children inherit tracing and
-		// BASH_XTRACEFD points their trace at the descriptor the spawn opens; a non-bash
-		// shell ignores both, and the record says so instead of guessing.
-		const tracing = isBashShell(this.#options.shell);
+		// Tracing is top-level-shell only: `-x` is an argument to this shell, and BASH_XTRACEFD
+		// points its trace at the descriptor the spawn opens. SHELLOPTS is deliberately not
+		// exported, so child bash processes are not traced and the record says so through
+		// `scope`. Undefined tracing support means disabled — never guessed.
+		const tracing = isBashShell(this.#options.shell) && this.#options.tracing?.supported === true;
 		const childEnv = tracing
-			? { ...env, SHELLOPTS: "xtrace", BASH_XTRACEFD: String(TRACE_STDIO_SLOT) }
+			? { ...env, BASH_XTRACEFD: String(TRACE_STDIO_SLOT) }
 			: env;
-		job.env = childEnv;
-		job.envNames = CURATED_ENV_NAMES.filter((name) => childEnv[name] !== undefined);
 		try {
 			const shelling = this.#spawn({
 				shell: this.#options.shell,
-				args: this.#options.shellArgs,
+				args: tracing ? ["-x", ...this.#options.shellArgs] : this.#options.shellArgs,
 				command: params.command,
 				cwd: params.cwd,
 				env: childEnv,
@@ -728,24 +705,14 @@ export class JobManager {
 			job.combined.push(chunk);
 			job.combinedBytes += chunk.length;
 		};
-		// The record counts output lines from the bytes the manager observes, so a detached
-		// job is counted without ever buffering it.
-		const countInto = (stream: OutputStream) => (chunk: Buffer) => {
-			const last = chunk[chunk.length - 1] ?? 0;
-			if (stream === "stdout") {
-				job.stdoutObserved += chunk.length;
-				job.stdoutNewlines += countNewlines(chunk);
-				job.stdoutLastByte = last;
-			}
-			else {
-				job.stderrObserved += chunk.length;
-				job.stderrNewlines += countNewlines(chunk);
-				job.stderrLastByte = last;
-			}
+		// One byte counter for both streams, incremented wherever the bytes arrive: the record
+		// reports observed volume without buffering it, so a detached job counts too.
+		const countBytes = (chunk: Buffer) => {
+			job.outputBytes += chunk.length;
 			onData(chunk);
 		};
-		shelling.stdout?.on("data", countInto("stdout"));
-		shelling.stderr?.on("data", countInto("stderr"));
+		shelling.stdout?.on("data", countBytes);
+		shelling.stderr?.on("data", countBytes);
 		const markEof = (stream: Readable | null) => {
 			if (!stream) {
 				return;
@@ -855,41 +822,35 @@ export class JobManager {
 	}
 
 	/**
-	 * Build and hand out one finalized record. The sink is injected, so this module stays
-	 * Pi-free; a failing sink is reported once and never touches the command result.
+	 * Build and hand out one finalized record from the facts the job already has, and hand it
+	 * to the sink. The record is fixed-size: it names the trace file instead of carrying trace
+	 * text, so its size never depends on output or trace volume. The sink is injected, so this
+	 * module stays Pi-free; a failing sink is reported once and never touches the command.
 	 */
 	#record(job: Job, view: JobView): void {
 		const sink = this.#options.recordSink;
 		if (!sink)
 			return;
 		try {
-			sink(buildInvocationRecord({
+			sink({
+				schema: RECORD_SCHEMA,
 				id: this.#options.recordId ? this.#options.recordId() : `rec_${randomBytes(4).toString("hex")}`,
 				toolCallId: job.toolCallId ?? null,
 				jobId: job.detached ? job.id : null,
-				// Recorded as authored, except where a curated value was typed literally: the spec
-				// substitutes those in recorded text, and the trace still shows what expanded.
-				command: substituteCuratedValues(job.command, job.env),
+				// Verbatim: the command as authored. Nothing is substituted out of it.
+				command: job.command,
 				cwd: job.cwd,
-				startedAt: job.startedAt,
+				startedAt: new Date(job.startedAt).toISOString(),
 				durationMs: (job.terminalAt ?? this.#now()) - job.startedAt,
 				// A settled job is never running; the fallback keeps the types honest.
 				outcome: view.outcome === "running" ? "completed" : view.outcome as RecordOutcome,
-				exitCode: view.exitCode,
-				error: view.error === undefined ? undefined : substituteCuratedValues(view.error, job.env),
+				exitCode: view.exitCode ?? null,
+				error: job.spawnError ?? null,
 				backgroundWriters: job.backgroundWriters,
-				envNames: job.envNames,
-				output: this.#outputStats(job),
-				observation: observe({
-					shell: this.#options.shell,
-					traceEstablished: job.traceEstablished,
-					traceLog: job.traceLog,
-					cwd: job.cwd,
-					env: job.env,
-					// Only a tracing shell resolves executables; probing names for another shell is wasted work.
-					builtinNames: isBashShell(this.#options.shell) ? this.#builtinNames(job.env, job.cwd) : undefined,
-				}),
-			}));
+				outputBytes: job.outputBytes,
+				logDir: job.dir,
+				observation: this.#observation(job),
+			});
 		}
 		catch (error) {
 			if (this.#recordFailed)
@@ -904,59 +865,20 @@ export class JobManager {
 		}
 	}
 
-	/**
-	 * Names the shell runs itself, probed once per shell per process. Builtins shadow files on
-	 * PATH, so a word the shell runs internally must never be recorded as an executable that ran.
-	 */
-	#builtinNames(env: Record<string, string | undefined>, cwd: string): ReadonlySet<string> {
-		const key = `${this.#options.shell}\u0000${this.#options.shellArgs.join("\u0000")}`;
-		const cached = builtinNamesByShell.get(key);
-		if (cached)
-			return cached;
-		const names = new Set<string>();
-		try {
-			const probeEnv = { ...env };
-			// Tracing variables would make the probe trace itself into nowhere.
-			delete probeEnv.SHELLOPTS;
-			delete probeEnv.BASH_XTRACEFD;
-			const result = spawnSync(this.#options.shell, [...this.#options.shellArgs, "compgen -b -k"], {
-				encoding: "utf8",
-				cwd,
-				env: probeEnv,
-				timeout: 2000,
-			});
-			if (result.status === 0 && typeof result.stdout === "string") {
-				for (const line of result.stdout.split("\n")) {
-					const name = line.trim();
-					if (name !== "")
-						names.add(name);
-				}
-			}
-		}
-		catch {
-			// A shell that cannot answer contributes nothing; resolution stays conservative.
-		}
-		builtinNamesByShell.set(key, names);
-		return names;
-	}
-
-	/** Output volume for the record: bytes and lines of both logs, and whether the model-facing cap bit. */
-	#outputStats(job: Job): InvocationRecordOutput {
-		// The manager's counters are authoritative; a log can lag behind them because the log
-		// stream writes asynchronously, so only a log ahead of the observed bytes adds bytes.
-		const stdoutBytes = Math.max(job.stdoutObserved, logSize(job.stdoutLog));
-		const stderrBytes = Math.max(job.stderrObserved, logSize(job.stderrLog));
-		const lines = streamLines(job.stdoutLog, job.stdoutObserved, job.stdoutNewlines, stdoutBytes, job.stdoutLastByte)
-			+ streamLines(job.stderrLog, job.stderrObserved, job.stderrNewlines, stderrBytes, job.stderrLastByte);
-		const truncated = stdoutBytes + stderrBytes > OUTPUT_MAX_BYTES || lines > OUTPUT_MAX_LINES;
-		return {
-			bytes: stdoutBytes + stderrBytes,
-			lines,
-			truncated,
-			// The model-facing excerpt is the tail of the two streams combined, so neither log
-			// alone holds the whole output: name the directory that holds both.
-			fullOutputPath: truncated ? job.dir : null,
-		};
+	/** What was observed: the top-level shell's xtrace, or the reason there is none. */
+	#observation(job: Job): RecordObservation {
+		// Nothing ran, so there is nothing to have traced.
+		if (job.spawnError)
+			return { method: "none", reason: "nothing ran, so nothing was traced" };
+		const shell = this.#options.shell;
+		if (!isBashShell(shell))
+			return { method: "none", reason: `non-bash shell: ${shell}` };
+		const tracing = this.#options.tracing;
+		if (tracing?.supported !== true)
+			return { method: "none", reason: tracing?.reason ?? "tracing support was not resolved for this session" };
+		if (!job.traceEstablished)
+			return { method: "none", reason: "the trace descriptor could not be opened" };
+		return { method: "xtrace", scope: "top-level-shell", tracePath: job.traceLog };
 	}
 
 	async #awaitSettle(job: Job): Promise<void> {
