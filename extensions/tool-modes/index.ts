@@ -1,9 +1,9 @@
-import { createCodemodeExtension, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 type Mode = "bash" | "codemode";
 const DEFAULT_TOOLS = new Set(["bash", "read", "write", "edit"]);
 
-export default async function (pi: ExtensionAPI) {
+export default function (pi: ExtensionAPI) {
 	let mode: Mode | undefined;
 	let normal = new Set<string>();
 	let selected = new Set<string>();
@@ -17,8 +17,8 @@ export default async function (pi: ExtensionAPI) {
 
 	function selectTools() {
 		if (mode === "codemode") {
-			// Direct tools must stay active to be callable. Codemode's native `only`
-			// loadout hides their declarations without changing their exposure.
+			// Direct tools must stay active to be callable. Filter their declarations
+			// at request time without replacing any registered tools.
 			const direct = pi.getAllTools().filter(({ name, exposure, sourceInfo }) =>
 				exposure === "direct" && name !== "codemode" && name !== "tool_search" &&
 				(sourceInfo.path !== `builtin:${name}` || DEFAULT_TOOLS.has(name) || normal.has(name)),
@@ -59,7 +59,14 @@ export default async function (pi: ExtensionAPI) {
 		rememberNewTools();
 		selectTools();
 		const snippet = systemPromptOptions.toolSnippets[mode];
-		systemPromptOptions.sections.tools = snippet ? `- ${mode}: ${snippet}` : `- ${mode}`;
+		const tools = [snippet ? `- ${mode}: ${snippet}` : `- ${mode}`];
+		if (mode === "codemode") {
+			const core = pi.getActiveTools().filter((name) => DEFAULT_TOOLS.has(name));
+			if (core.length)
+				tools.push(`Call ${core.map((name) => `\`tools.${name}\``).join(", ")} in Codemode scripts.`);
+			tools.push("Use `api(...)` or `ALL_TOOLS` inside Codemode to discover other callable tools.");
+		}
+		systemPromptOptions.sections.tools = tools.join("\n\n");
 	});
 
 	// Pi or another extension can activate tools during a run (e.g. MCP discovery).
@@ -73,8 +80,4 @@ export default async function (pi: ExtensionAPI) {
 			return { ...message, toolsAdded: message.toolsAdded.filter(({ name }) => name === mode) };
 		}) };
 	});
-
-	await createCodemodeExtension({
-		get mode() { return mode === "codemode" ? "only" : undefined; },
-	})(pi);
 }

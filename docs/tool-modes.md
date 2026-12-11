@@ -7,7 +7,7 @@ Both modes start off. With neither enabled, Pi uses its normal tool selection.
 | `/bash-only` | Only Pi's stock `bash`. Commands return when they finish; `timeout` is optional. |
 | `/codemode-only` | Only Pi's native `codemode`. Scripts can discover and call the underlying tools. |
 
-The active mode appears in the footer. Run the same command again to restore the previous tool selection, or run the other command to switch modes directly. The toggles do not change Pi's settings on disk.
+The active mode appears in the footer. Run the same command again to restore the previous tool selection, or run the other command to switch modes directly. The toggles do not change Pi's settings on disk. `/codemode-only` requires the built-in Codemode extension to be enabled in `pi config`.
 
 ## What's available through Codemode
 
