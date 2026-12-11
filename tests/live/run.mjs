@@ -69,6 +69,10 @@ async function probe(t, { mcp = false, extraArgs = [] } = {}) {
 		await writeFile(custom, `
 import { Type } from "typebox";
 export default (pi) => {
+	pi.on("before_agent_start", ({ systemPromptOptions }) => {
+		systemPromptOptions.sections.fixture_registration = pi.getAllTools()
+			.find((tool) => tool.name === "codemode")?.sourceInfo.path ?? "missing";
+	});
 	for (const [name, exposure] of [["fixture_custom", "direct"], ["fixture_model_only", "model-only"]]) {
 		pi.registerTool({
 			name, label: name, description: "Custom fixture tool", exposure,
@@ -175,6 +179,8 @@ test("Bash-only still executes shell paths, waits for completion, and reports er
 test("switching modes exposes only Codemode and keeps default, custom, and MCP tools callable", async (t) => {
 	const prompt = await probe(t, { mcp: true });
 	const normal = await prompt("Check native tool selection.");
+	assert.ok(normal.requests[0].messages[0].content.includes("<fixture_registration>\nbuiltin:codemode\n</fixture_registration>"),
+		"Pi's built-in extension should own Codemode even when the toggles are off");
 	const baseline = names(normal.requests[0]);
 	assert.ok(baseline.includes("fixture_model_only"));
 	assert.ok(!baseline.includes("fixture_custom"));
@@ -194,8 +200,10 @@ text((await tools.mcp__fixture__echo_direct({})).content);
 ` }]]);
 	for (const request of requests)
 		assert.deepEqual(names(request), ["codemode"]);
+	assert.ok(requests[0].messages[0].content.includes("<fixture_registration>\nbuiltin:codemode\n</fixture_registration>"),
+		"Enabling Codemode-only should not replace the built-in tool");
 	for (const tool of defaults)
-		assert.ok(requests[0].messages[0].content.includes(`### \`${tool}\``), `Codemode prompt should list ${tool}`);
+		assert.ok(requests[0].messages[0].content.includes(`\`tools.${tool}\``), `Codemode prompt should list ${tool}`);
 	assert.doesNotMatch(requests[0].messages[0].content, /^- tool_search:/m);
 	assert.equal(results.length, 1);
 	assert.equal(results[0].isError, false, text(results[0]));
