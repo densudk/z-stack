@@ -1,7 +1,7 @@
 # Plan: Issue #1 — Pilot a Bash-only Pi extension with async jobs and MCPFS
 
 > Historical plan. The job manager and MCP bridge have been removed. See
-> [Bash-only mode](bash-only-beta.md) for current behavior.
+> [Pi tool modes](tool-modes.md) for current behavior.
 
 ## Approach in one paragraph
 

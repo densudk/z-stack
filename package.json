@@ -14,7 +14,7 @@
       "./prompts"
     ],
     "extensions": [
-      "./extensions/bash-only"
+      "./extensions/tool-modes"
     ]
   }
 }
