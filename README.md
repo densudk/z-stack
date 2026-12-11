@@ -1,6 +1,6 @@
 # z-stack
 
-A small, coding-focused toolkit of agent skills and prompt templates. It also ships one Pi extension — the [Bash-only mode](docs/bash-only-beta.md) — enabled by default; it installs no agent profiles or global instructions.
+A small, coding-focused toolkit of agent skills and prompt templates. It also ships a Pi extension with optional [Bash-only and Codemode-only modes](docs/tool-modes.md). It installs no agent profiles or global instructions.
 
 ## Install
 
@@ -27,11 +27,11 @@ Run the installer from the project you want to configure, or pass its directory 
 
 Pi also discovers `.agents/skills/`. Avoid installing the same catalog twice into overlapping Pi scopes.
 
-## Bash-only mode
+## Pi tool modes
 
-By default, the extension exposes only Pi's built-in `bash` tool. It runs shell commands and returns their output when they finish. There is no job manager or MCP bridge.
+Both modes are off by default. In the Pi TUI, `/bash-only` exposes only stock Bash, and `/codemode-only` exposes only native Codemode with the default tools, callable extension tools, and MCP tools available inside scripts. Run the same command again to restore normal tools, or run the other command to switch modes.
 
-Set `ZSTACK_BASH=0` for one run, or disable the extension in Pi's package settings, to keep Pi's normal tool selection. See [Bash-only mode](docs/bash-only-beta.md) for usage and verification.
+See [Pi tool modes](docs/tool-modes.md) for what is available in each mode.
 
 ## Catalog
 
