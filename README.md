@@ -1,6 +1,6 @@
 # z-stack
 
-A small, coding-focused toolkit of agent skills and prompt templates. It also ships one Pi extension — the [bash-only beta](docs/bash-only-beta.md) — enabled by default; it installs no agent profiles or global instructions.
+A small, coding-focused toolkit of agent skills and prompt templates. It also ships one Pi extension — the [Bash-only mode](docs/bash-only-beta.md) — enabled by default; it installs no agent profiles or global instructions.
 
 ## Install
 
@@ -27,15 +27,11 @@ Run the installer from the project you want to configure, or pass its directory 
 
 Pi also discovers `.agents/skills/`. Avoid installing the same catalog twice into overlapping Pi scopes.
 
-## Bash-only beta
+## Bash-only mode
 
-The package ships a Pi extension that gives the model exactly one tool (`bash`): commands that finish quickly return inline, longer commands detach into a job you can watch, read, and cancel, and cataloged MCP servers are reachable from the shell. It is **enabled by default** when the package is installed, and the provider sees only `bash` (the other built-in tools are withdrawn).
+By default, the extension exposes only Pi's built-in `bash` tool. It runs shell commands and returns their output when they finish. There is no job manager or MCP bridge.
 
-- **MCP catalog:** servers are declared under `<agent-dir>/mcp/servers/` (one JSON file per server, `mcpServers` shape). They are loaded natively by Pi; the model reaches them from bash with `mcp/search`, `mcp/<server>/tools/<tool> --help`, then `mcp/<server>/tools/<tool> --name value`. A same-named `mcp.json` server wins over a catalog entry.
-- **One-run kill switch:** `ZSTACK_BASH=0` makes the extension do nothing (stock Pi behavior).
-- **Disable for good:** use Pi's settings package filter for z-stack (`"extensions": []` or `["!extensions/bash-only/*"]`), or run Pi without the package.
-
-Design notes, the job model, and verification: [docs/bash-only-beta.md](docs/bash-only-beta.md). Synthetic example catalog and a fixture MCP server: [examples/mcpfs/README.md](examples/mcpfs/README.md).
+Set `ZSTACK_BASH=0` for one run, or disable the extension in Pi's package settings, to keep Pi's normal tool selection. See [Bash-only mode](docs/bash-only-beta.md) for usage and verification.
 
 ## Catalog
 
