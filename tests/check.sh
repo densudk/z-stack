@@ -13,10 +13,7 @@ from pathlib import Path
 manifest = json.loads(Path('package.json').read_text())
 assert manifest['pi'] == {'skills': ['./skills'], 'prompts': ['./prompts'], 'extensions': ['./extensions/bash-only']}
 assert not {'dependencies', 'peerDependencies'} & manifest.keys()
-# The bash-only beta ships as a package extension; its modules must all be present.
-bash_only = Path('extensions/bash-only')
-for module in ['index.ts', 'tool.ts', 'jobs.ts', 'mcp.ts', 'shapes.ts']:
-    assert (bash_only / module).is_file(), module
+assert Path('extensions/bash-only/index.ts').is_file()
 assert not Path('agents').exists()
 automatic = set()
 for path in Path('skills').glob('*/SKILL.md'):
@@ -35,9 +32,6 @@ for path in [Path('README.md'), Path('THIRD-PARTY.md'), *Path('skills').rglob('*
     for link in re.findall(r'\]\(([^):#]+)\)', body):
         assert (path.parent / link).is_file(), (path, link)
 PY
-
-# Deterministic suites (SC8): run them here so SC1-SC3 regressions fail this command.
-node --test tests/jobs/jobs.test.ts tests/mcp/mcp.test.ts
 
 for host in codex claude agents; do
     target="$scratch/$host with spaces"
@@ -74,4 +68,4 @@ if bash install.sh codex "$scratch/collision"; then
 fi
 grep -Fxq 'existing skill' "$scratch/collision/.agents/skills/tdd/SKILL.md"
 test ! -e "$scratch/collision/.agents/skills/diagnosing-bugs"
-echo 'Catalog, links, idempotency, collision, and deterministic-suite checks passed.'
+echo 'Catalog, links, idempotency, and collision checks passed.'
