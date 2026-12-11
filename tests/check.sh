@@ -12,7 +12,8 @@ from pathlib import Path
 
 manifest = json.loads(Path('package.json').read_text())
 assert manifest['pi'] == {'skills': ['./skills'], 'prompts': ['./prompts'], 'extensions': ['./extensions/tool-modes']}
-assert not {'dependencies', 'peerDependencies'} & manifest.keys()
+assert 'dependencies' not in manifest
+assert manifest['peerDependencies'] == {'@earendil-works/pi-coding-agent': '*', 'typebox': '*'}
 assert Path('extensions/tool-modes/index.ts').is_file()
 assert not Path('agents').exists()
 automatic = set()
