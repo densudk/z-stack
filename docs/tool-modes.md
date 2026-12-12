@@ -1,21 +1,20 @@
-# Pi tool modes
+# Pi tools
 
-Both modes start off. With neither enabled, Pi uses its normal tool selection.
+z-stack replaces the old `/bash-only` and `/codemode-only` toggles with one default tool set:
 
-| Toggle in the Pi TUI | What the model sees |
+| Tool | Purpose |
 | --- | --- |
-| `/bash-only` | Only Pi's stock `bash`. Commands return when they finish; `timeout` is optional. |
-| `/codemode-only` | Only Pi's native `codemode`. Scripts can discover and call the underlying tools. |
+| `bash` | Pi’s stock shell tool. Use it for text files and commands. |
+| `tool_search` | Pi’s native discovery tool. Matches become callable after discovery and stay available on that session branch. |
+| `read_image` | Read a local JPEG, PNG, GIF, WebP, or BMP as an attachment using Pi’s normal image handling. Takes only `path` and rejects text, even when it has an image extension. |
 
-The active mode appears in the footer. Run the same command again to restore the previous tool selection, or run the other command to switch modes directly. The toggles do not change Pi's settings on disk. `/codemode-only` requires the built-in Codemode extension to be enabled in `pi config`.
+## MCP discovery
 
-## What's available through Codemode
+Set `"exposure": "deferred"` for each MCP server you want to use in Pi’s `mcp.json` or `/mcp`. Remove any `direct` overrides for tools you want to discover. Pi’s stock `codemode`-exposure MCP tools are also searchable by `tool_search` when their schemas can be declared. Tools configured as `direct` aren’t exposed by this loadout; `hidden` tools remain hidden. z-stack does not edit your MCP configuration or replace Pi’s connections, permissions, or tool execution.
 
-- The stock defaults are `bash`, `read`, `write`, and `edit`. Optional built-ins such as `find`, `ls`, and `grep` are included only if enabled in Pi.
-- Callable tools from other extensions and configured MCP servers can be found with `api(...)`, `searchTools(...)`, or `ALL_TOOLS`, then called through `tools`. Tools that Pi excludes or that are explicitly `hidden` or `model-only` are not made callable.
-- Pi still handles MCP connections, tool permissions, and execution. This extension changes what the model sees, not the tools' permissions.
+The tool set is not a security boundary. To get Pi’s normal selection again, disable z-stack’s `extensions/tool-modes` in `pi config` and reload. Skills and prompt templates can stay installed. If you disable Pi’s built-in Tool Search extension, `tool_search` is unavailable.
 
 ## Verification
 
 - `bash tests/check.sh` checks repository and installer invariants.
-- `node --test tests/live/run.mjs` verifies the toggles and exercises real Bash, Codemode, custom, and MCP calls with a local scripted provider. No credentials are needed.
+- `node --test tests/live/run.mjs` verifies the provider-facing declarations, native Bash and MCP discovery, and image-only reads without credentials.

@@ -1,6 +1,6 @@
 # z-stack
 
-A small, coding-focused toolkit of agent skills and prompt templates. It also ships a Pi extension with optional [Bash-only and Codemode-only modes](docs/tool-modes.md). It installs no agent profiles or global instructions.
+A small, coding-focused toolkit of agent skills and prompt templates. In Pi, it starts with [three tools](docs/tool-modes.md): Bash, deferred tool search, and an image-only reader. It installs no agent profiles or global instructions.
 
 ## Install
 
@@ -27,11 +27,11 @@ Run the installer from the project you want to configure, or pass its directory 
 
 Pi also discovers `.agents/skills/`. Avoid installing the same catalog twice into overlapping Pi scopes.
 
-## Pi tool modes
+## Pi tools
 
-Both modes are off by default. In the Pi TUI, `/bash-only` exposes only stock Bash, and `/codemode-only` exposes only native Codemode with the default tools, callable extension tools, and MCP tools available inside scripts. Run the same command again to restore normal tools, or run the other command to switch modes.
+Pi sessions with the extension start with `bash`, `tool_search`, and `read_image`. Set MCP server exposure to `deferred` to make its tools discoverable without loading them upfront. This replaces the old `/bash-only` and `/codemode-only` toggles.
 
-See [Pi tool modes](docs/tool-modes.md) for what is available in each mode.
+See [Pi tools](docs/tool-modes.md) for MCP configuration and how to restore Pi’s normal selection.
 
 ## Catalog
 
