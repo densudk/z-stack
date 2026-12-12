@@ -10,5 +10,5 @@ disable-model-invocation: true
 4. Read [review-loop](../review-loop/SKILL.md) and get independent review. Stop before publishing if proof or review is unavailable or a blocker remains.
 5. For a PR, read [pr](../pr/SKILL.md). Follow the repo's shipping policy and update issue status as appropriate. Never merge. Return the PR or pushed commit and the proof.
 
-Domain guide: take the domain from the spec's `Domain:` line, else infer it from the repo.
-If `../../domains/<domain>/implement.md` exists, read it and follow it. Otherwise continue without one.
+Domain guides: take the domains from the spec's `Domain:` line; without one, list `../../domains/` and pick those that fit.
+For each, read `../../domains/<domain>/implement.md` if it exists and follow it. Otherwise continue without one.

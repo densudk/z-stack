@@ -9,4 +9,4 @@ Write in this order:
 
 Leave layout, routes, and style open unless the brief fixes them. When revising, mark additions `(new)` and cite old screen numbers as `was N`.
 
-Done when every flowchart edge appears on some screen and every screen appears in the flowchart. Publish via [spec](../../skills/spec/SKILL.md); build via [implement](../../skills/implement/SKILL.md).
+Done when every user-triggered edge appears on some screen and every screen appears in the flowchart. Publish via [spec](../../skills/spec/SKILL.md); build via [implement](../../skills/implement/SKILL.md).

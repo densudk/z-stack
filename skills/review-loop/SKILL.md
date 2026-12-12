@@ -8,5 +8,5 @@ Give one fresh reviewer the spec, diff against the base, and proof. Use the host
 
 Verify findings, fix real ones, rerun affected checks, and have changed behavior reviewed. Stop at three rounds or approval, whichever comes first. Missing review or an unresolved blocker is not approval; report it without shipping.
 
-Domain guide: take the domain from the spec's `Domain:` line, else infer it from the repo.
-If `../../domains/<domain>/review.md` exists, read it and follow it. Otherwise continue without one.
+Domain guides: take the domains from the spec's `Domain:` line; without one, list `../../domains/` and pick those that fit.
+For each, read `../../domains/<domain>/review.md` if it exists and follow it. Otherwise continue without one.
