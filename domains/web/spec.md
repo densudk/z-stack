@@ -1,10 +1,4 @@
----
-name: behavior-spec
-description: "Formalize a feature or system as a behavioral spec: invariants, state flow, who sees what when."
-disable-model-invocation: true
----
-
-A behavioral spec is a contract, not a design: it pins down what the system does and stays silent on pixels. Use it for a whole system or a single feature, whenever workflows cross screens, roles, or lifecycle states. Skeleton: [TEMPLATE.md](TEMPLATE.md).
+A behavioral spec is a contract, not a design: it pins down what the system does and stays silent on pixels. Use it for a whole system or a single feature, whenever workflows cross screens, roles, or lifecycle states. Skeleton: [spec-template](spec-template.md).
 
 Write in this order:
 
@@ -15,4 +9,4 @@ Write in this order:
 
 Leave layout, routes, and style open unless the brief fixes them. When revising, mark additions `(new)` and cite old screen numbers as `was N`.
 
-Done when every flowchart edge appears on some screen and every screen appears in the flowchart. Publish via [spec](../spec/SKILL.md); build via [implement](../implement/SKILL.md).
+Done when every flowchart edge appears on some screen and every screen appears in the flowchart. Publish via [spec](../../skills/spec/SKILL.md); build via [implement](../../skills/implement/SKILL.md).
