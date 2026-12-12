@@ -27,7 +27,7 @@ for path in Path('skills').glob('*/SKILL.md'):
         assert not policy.exists(), path
         automatic.add(path.parent.name)
 assert automatic == {'diagnosing-bugs', 'tdd', 'codebase-design'}, automatic
-for path in [Path('README.md'), Path('THIRD-PARTY.md'), *Path('skills').rglob('*.md'), *Path('domains').rglob('*.md')]:
+for path in [Path('README.md'), Path('THIRD-PARTY.md'), Path('AGENTS.md'), *Path('skills').rglob('*.md'), *Path('domains').rglob('*.md')]:
     body = path.read_text()
     assert not re.search(r'GLOSSARY(?:-MAP)?\.md', body), path
     for link in re.findall(r'\]\(([^):#]+)\)', body):
@@ -55,7 +55,6 @@ for host in codex claude agents pi; do
             test "$(readlink -- "$skills/${skill##*/}")" = "$skill"
         done
         test "$(readlink -- "$(dirname -- "$skills")/domains")" = "$repo/domains"
-        test -f "$skills/implement/../review-loop/SKILL.md"
         test -f "$skills/implement/../pr/SKILL.md"
     fi
     for prompt in "$repo"/prompts/*.md; do

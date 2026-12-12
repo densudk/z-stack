@@ -41,13 +41,13 @@ Automatically discoverable: **diagnosing-bugs**, **tdd**, **codebase-design**. E
 | --- | --- |
 | Resolve scope, capture it, deliver it | `grill`, `spec`, `implement` |
 | Manage z-stack itself | `z-stack` |
-| Review or hand off a PR | `review-loop`, `pr`, `babysit-pr` |
+| Review or hand off a PR | `pr`, `babysit-pr` |
 | Examine a codebase or its domain | `audit`, `domain-modeling` |
 | Polish UI, research, teach, or write instructions | `unslop`, `research`, `teach`, `writing-for-agents` |
 
 `spec` publishes a GitHub issue by default. `implement` takes the issue or another spec and follows the repository's shipping policy. Its independent reviewer must already be available in the host; z-stack does not install one. `implement` never merges.
 
-Domain guides live in `domains/<domain>/<step>.md`. `spec`, `implement`, and `review-loop` read the guide for the spec's `Domain:` line, inferred from the repo when absent.
+Domain guides live in `domains/<domain>/<step>.md`. `spec` and `implement` read the guide for the spec's `Domain:` line, inferred from the repo when absent.
 
 Specs on a board include a status reminder. For direct work on other issues, link to [GitHub Project status](skills/spec/PROJECTS.md) from the project's own instructions. Set one Project in those instructions if the issue and repository do not identify it unambiguously.
 
