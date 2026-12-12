@@ -39,12 +39,12 @@ Automatically discoverable: **diagnosing-bugs**, **tdd**, **codebase-design**. E
 
 | Task | Skill |
 | --- | --- |
-| Resolve scope, capture it, deliver it | `grill`, `spec`, `full-send` |
+| Resolve scope, capture it, deliver it | `grill`, `spec`, `implement` |
 | Review or hand off a PR | `review-loop`, `pr`, `babysit-pr` |
 | Examine a codebase or its domain | `audit`, `domain-modeling` |
 | Polish UI, research, teach, or write instructions | `unslop`, `research`, `teach`, `writing-for-agents` |
 
-`spec` publishes a GitHub issue by default. `full-send` takes the issue or another spec and follows the repository's shipping policy. Its independent reviewer must already be available in the host; z-stack does not install one. `full-send` never merges.
+`spec` publishes a GitHub issue by default. `implement` takes the issue or another spec and follows the repository's shipping policy. Its independent reviewer must already be available in the host; z-stack does not install one. `implement` never merges.
 
 Specs on a board include a status reminder. For direct work on other issues, link to [GitHub Project status](skills/spec/PROJECTS.md) from the project's own instructions. Set one Project in those instructions if the issue and repository do not identify it unambiguously.
 

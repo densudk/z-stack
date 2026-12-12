@@ -44,8 +44,8 @@ for host in codex claude agents; do
     for skill in "$repo"/skills/*; do
         test "$(readlink -- "$skills/${skill##*/}")" = "$skill"
     done
-    test -f "$skills/full-send/../review-loop/SKILL.md"
-    test -f "$skills/full-send/../pr/SKILL.md"
+    test -f "$skills/implement/../review-loop/SKILL.md"
+    test -f "$skills/implement/../pr/SKILL.md"
     test ! -e "$target/AGENTS.md"
     for prompt in "$repo"/prompts/*.md; do
         name=${prompt##*/}

@@ -1,5 +1,5 @@
 ---
-name: full-send
+name: implement
 description: "Implement, prove, review, and ship one agreed spec."
 disable-model-invocation: true
 ---
@@ -9,3 +9,7 @@ disable-model-invocation: true
 3. Implement the smallest complete change and run the checks that prove the success criteria. Bring up the app if proof requires observing it.
 4. Read [review-loop](../review-loop/SKILL.md) and get independent review. Stop before publishing if proof or review is unavailable or a blocker remains.
 5. For a PR, read [pr](../pr/SKILL.md). Follow the repo's shipping policy and update issue status as appropriate. Never merge. Return the PR or pushed commit and the proof.
+
+Read the guide for the work type:
+
+- Web app: [web-app](web-app.md)
