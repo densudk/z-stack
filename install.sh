@@ -2,26 +2,40 @@
 # Install local links. Keep this checkout at the same path.
 set -euo pipefail
 
-case ${1:-} in codex|claude|agents) host=$1;; *)
-    echo "Usage: bash install.sh {codex|claude|agents} [project-directory]" >&2
+case ${1:-} in codex|claude|agents|pi) host=$1;; *)
+    echo "Usage: bash install.sh {codex|claude|agents|pi} [project-directory]" >&2
     exit 2
 esac
 repo=$(cd -- "$(dirname -- "$0")" && pwd -P)
 target=$(cd -- "${2:-.}" && pwd -P)
-skill_dir="$target/.agents/skills"
-[[ $host != claude ]] || skill_dir="$target/.claude/skills"
 
 from=() to=()
-for skill in "$repo"/skills/*; do
-    from+=("$skill")
-    to+=("$skill_dir/${skill##*/}")
-done
-if [[ $host == claude ]]; then
-    for prompt in "$repo"/prompts/*.md; do
-        from+=("$prompt")
-        to+=("$target/.claude/commands/${prompt##*/}")
+if [[ $host != pi ]]; then
+    # Pi loads skills and prompts from the package; linked hosts need them.
+    skill_dir="$target/.agents/skills"
+    [[ $host != claude ]] || skill_dir="$target/.claude/skills"
+    for skill in "$repo"/skills/*; do
+        from+=("$skill")
+        to+=("$skill_dir/${skill##*/}")
     done
+    if [[ $host == claude ]]; then
+        for prompt in "$repo"/prompts/*.md; do
+            from+=("$prompt")
+            to+=("$target/.claude/commands/${prompt##*/}")
+        done
+    fi
+    from+=("$repo/domains")
+    to+=("$(dirname -- "$skill_dir")/domains")
 fi
+
+case $host in
+    pi) instr="$HOME/.pi/agent/AGENTS.md" ;;
+    codex) instr="$HOME/.codex/AGENTS.md" ;;
+    claude) instr="$HOME/.claude/CLAUDE.md" ;;
+    agents) instr="$HOME/.agents/AGENTS.md" ;;
+esac
+from+=("$repo/PROMPT.md")
+to+=("$instr")
 
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
