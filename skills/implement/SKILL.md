@@ -9,3 +9,6 @@ disable-model-invocation: true
 3. Implement the smallest complete change and run the checks that prove the success criteria. Bring up the app if proof requires observing it.
 4. Read [review-loop](../review-loop/SKILL.md) and get independent review. Stop before publishing if proof or review is unavailable or a blocker remains.
 5. For a PR, read [pr](../pr/SKILL.md). Follow the repo's shipping policy and update issue status as appropriate. Never merge. Return the PR or pushed commit and the proof.
+
+Domain guide: take the domain from the spec's `Domain:` line, else infer it from the repo.
+If `../../domains/<domain>/implement.md` exists, read it and follow it. Otherwise continue without one.
