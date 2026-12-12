@@ -27,26 +27,36 @@ for path in Path('skills').glob('*/SKILL.md'):
         assert not policy.exists(), path
         automatic.add(path.parent.name)
 assert automatic == {'diagnosing-bugs', 'tdd', 'codebase-design'}, automatic
-for path in [Path('README.md'), Path('THIRD-PARTY.md'), *Path('skills').rglob('*.md')]:
+for path in [Path('README.md'), Path('THIRD-PARTY.md'), Path('AGENTS.md'), *Path('skills').rglob('*.md'), *Path('domains').rglob('*.md')]:
     body = path.read_text()
     assert not re.search(r'GLOSSARY(?:-MAP)?\.md', body), path
     for link in re.findall(r'\]\(([^):#]+)\)', body):
         assert (path.parent / link).is_file(), (path, link)
 PY
 
-for host in codex claude agents; do
+mkdir -- "$scratch/home"
+for host in codex claude agents pi; do
     target="$scratch/$host with spaces"
     mkdir -- "$target"
-    bash install.sh "$host" "$target"
-    bash install.sh "$host" "$target"
-    skills="$target/.agents/skills"
-    [[ $host != claude ]] || skills="$target/.claude/skills"
-    for skill in "$repo"/skills/*; do
-        test "$(readlink -- "$skills/${skill##*/}")" = "$skill"
-    done
-    test -f "$skills/full-send/../review-loop/SKILL.md"
-    test -f "$skills/full-send/../pr/SKILL.md"
+    HOME="$scratch/home" bash install.sh "$host" "$target"
+    HOME="$scratch/home" bash install.sh "$host" "$target"
+    case $host in
+        pi) instr="$scratch/home/.pi/agent/AGENTS.md" ;;
+        codex) instr="$scratch/home/.codex/AGENTS.md" ;;
+        claude) instr="$scratch/home/.claude/CLAUDE.md" ;;
+        agents) instr="$scratch/home/.agents/AGENTS.md" ;;
+    esac
+    test "$(readlink -- "$instr")" = "$repo/PROMPT.md"
     test ! -e "$target/AGENTS.md"
+    if [[ $host != pi ]]; then
+        skills="$target/.agents/skills"
+        [[ $host != claude ]] || skills="$target/.claude/skills"
+        for skill in "$repo"/skills/*; do
+            test "$(readlink -- "$skills/${skill##*/}")" = "$skill"
+        done
+        test "$(readlink -- "$(dirname -- "$skills")/domains")" = "$repo/domains"
+        test -f "$skills/implement/../pr/SKILL.md"
+    fi
     for prompt in "$repo"/prompts/*.md; do
         name=${prompt##*/}
         case "$host" in
@@ -63,10 +73,19 @@ done
 
 mkdir -p -- "$scratch/collision/.agents/skills/tdd"
 printf '%s\n' 'existing skill' > "$scratch/collision/.agents/skills/tdd/SKILL.md"
-if bash install.sh codex "$scratch/collision"; then
+if HOME="$scratch/home" bash install.sh codex "$scratch/collision"; then
     echo 'Installer unexpectedly accepted a conflict' >&2
     exit 1
 fi
 grep -Fxq 'existing skill' "$scratch/collision/.agents/skills/tdd/SKILL.md"
 test ! -e "$scratch/collision/.agents/skills/diagnosing-bugs"
-echo 'Catalog, links, idempotency, and collision checks passed.'
+home2="$scratch/home2"
+mkdir -p -- "$home2/.pi/agent"
+printf '%s\n' 'existing agreement' > "$home2/.pi/agent/AGENTS.md"
+mkdir -- "$scratch/pi-conflict"
+if HOME="$home2" bash install.sh pi "$scratch/pi-conflict"; then
+    echo 'Installer unexpectedly accepted a conflict' >&2
+    exit 1
+fi
+grep -Fxq 'existing agreement' "$home2/.pi/agent/AGENTS.md"
+echo 'Catalog, links, idempotency, and collision checks passed.' 
