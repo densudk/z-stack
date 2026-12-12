@@ -4,28 +4,28 @@ A small, coding-focused toolkit of agent skills and prompt templates. In Pi, it 
 
 ## Install
 
-**Pi**
+Clone or fork the repo, keep the checkout in place, and install from it:
 
 ```sh
-pi install git:github.com/densudk/z-stack
+pi install ./z-stack
+bash install.sh pi
 ```
 
-Open a fresh session. Use `/skill:<name>` for skills and `/show-me`, `/wait-what`, `/handoff`, or `/just-do-it` for prompts.
+`pi install` loads skills, prompts, and the tool-modes extension from the checkout. `install.sh pi` links `PROMPT.md` as `~/.pi/agent/AGENTS.md` and never overwrites an existing file. Update with `git pull --ff-only`. Don't commit machine-local install links. Open a fresh session; use `/skill:<name>` for skills and `/show-me`, `/wait-what`, `/handoff`, or `/just-do-it` for prompts.
+
+Skills come from the package for Pi. Don't also link them into `.agents/skills/` in a Pi workspace — Pi would discover them twice.
 
 **Codex, Claude Code, and other Agent Skills clients**
 
 ```sh
-git clone https://github.com/densudk/z-stack.git ~/dev/z-stack
-bash ~/dev/z-stack/install.sh codex        # or: claude, agents
+bash install.sh codex        # or: claude, agents
 ```
 
-Run the installer from the project you want to configure, or pass its directory as the second argument. Pass `"$HOME"` for a personal install. It links individual resources from the checkout, refuses to replace conflicting files, and can be run again. Keep the checkout in place and use `git pull --ff-only` to update. Don't commit machine-local install links.
+Run from the project you want to configure, or pass its directory as the second argument. The installer links skills, `domains/` beside the skills directory, prompt commands (Claude) or wrappers (Codex), and `PROMPT.md` as the host's global instructions file. It refuses to overwrite conflicting files and can be run again.
 
-- **Codex:** pick a skill with `$name`, including `$show-me` and the other prompt wrappers. No deprecated custom prompts are needed.
+- **Codex:** pick a skill with `$name`, including `$show-me` and the other prompt wrappers.
 - **Claude Code:** use `/name` for skills and prompt commands.
 - **Other clients:** `agents` installs the standard `.agents/skills/` layout. Copy text from `prompts/` when the host has no compatible custom commands. Invocation settings beyond the standard format are client-specific.
-
-Pi also discovers `.agents/skills/`. Avoid installing the same catalog twice into overlapping Pi scopes.
 
 ## Pi tools
 
@@ -40,15 +40,18 @@ Automatically discoverable: **diagnosing-bugs**, **tdd**, **codebase-design**. E
 | Task | Skill |
 | --- | --- |
 | Resolve scope, capture it, deliver it | `grill`, `spec`, `implement` |
+| Manage z-stack itself | `z-stack` |
 | Review or hand off a PR | `review-loop`, `pr`, `babysit-pr` |
 | Examine a codebase or its domain | `audit`, `domain-modeling` |
 | Polish UI, research, teach, or write instructions | `unslop`, `research`, `teach`, `writing-for-agents` |
 
 `spec` publishes a GitHub issue by default. `implement` takes the issue or another spec and follows the repository's shipping policy. Its independent reviewer must already be available in the host; z-stack does not install one. `implement` never merges.
 
+Domain guides live in `domains/<domain>/<step>.md`. `spec`, `implement`, and `review-loop` read the guide for the spec's `Domain:` line, inferred from the repo when absent.
+
 Specs on a board include a status reminder. For direct work on other issues, link to [GitHub Project status](skills/spec/PROJECTS.md) from the project's own instructions. Set one Project in those instructions if the issue and repository do not identify it unambiguously.
 
-[Optional baseline](PROMPT.md): copy it into project instructions only if useful. No installer loads it.
+[Working agreement](PROMPT.md): `install.sh` links it as the host's global instructions file and never overwrites an existing one.
 
 ## Migrating from pi-setup
 
