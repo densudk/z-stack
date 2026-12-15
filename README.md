@@ -1,66 +1,47 @@
-# z-stack
+# Z-stack
 
-A small, coding-focused toolkit of agent skills and prompt templates. In Pi, it starts with [three tools](docs/tool-modes.md): Bash, deferred tool search, and an image-only reader. It installs no agent profiles or global instructions.
+Z-stack is a modality-driven setup for the Pi coding agent. **Choose what you want Pi to do, not which specialist to call.** Pi picks up the relevant domain knowledge from your editable copy of Z-stack.
 
-## Install
-
-Clone or fork the repo, keep the checkout in place, and install from it:
-
-```sh
-pi install ./z-stack
-bash install.sh pi
-```
-
-`pi install` loads skills, prompts, and the tool-modes extension from the checkout. `install.sh pi` links `PROMPT.md` as `~/.pi/agent/AGENTS.md` and never overwrites an existing file. Update with `git pull --ff-only`. Don't commit machine-local install links. Open a fresh session; use `/skill:<name>` for skills and `/show-me`, `/wait-what`, `/handoff`, or `/just-do-it` for prompts.
-
-Skills come from the package for Pi. Don't also link them into `.agents/skills/` in a Pi workspace — Pi would discover them twice.
-
-**Codex, Claude Code, and other Agent Skills clients**
-
-```sh
-bash install.sh codex        # or: claude, agents
-```
-
-Run from the project you want to configure, or pass its directory as the second argument. The installer links skills, `domains/` beside the skills directory, prompt commands (Claude) or wrappers (Codex), and `PROMPT.md` as the host's global instructions file. It refuses to overwrite conflicting files and can be run again.
-
-- **Codex:** pick a skill with `$name`, including `$show-me` and the other prompt wrappers.
-- **Claude Code:** use `/name` for skills and prompt commands.
-- **Other clients:** `agents` installs the standard `.agents/skills/` layout. Copy text from `prompts/` when the host has no compatible custom commands. Invocation settings beyond the standard format are client-specific.
-
-## Pi tools
-
-Pi sessions with the extension start with `bash`, `tool_search`, and `read_image`. Set MCP server exposure to `deferred` to make its tools discoverable without loading them upfront. This replaces the old `/bash-only` and `/codemode-only` toggles.
-
-See [Pi tools](docs/tool-modes.md) for MCP configuration and how to restore Pi’s normal selection.
-
-## Catalog
-
-Automatically discoverable: **diagnosing-bugs**, **tdd**, **codebase-design**. Everything else is explicit-only on the named hosts, or read as a reference by another skill.
-
-| Task | Skill |
+| When you want to… | Try this in Pi |
 | --- | --- |
-| Resolve scope, capture it, deliver it | `grill`, `spec`, `implement` |
-| Manage z-stack itself | `z-stack` |
-| Review or hand off a PR | `pr`, `babysit-pr` |
-| Examine a codebase or its domain | `audit`, `domain-modeling` |
-| Polish UI, research, teach, or write instructions | `unslop`, `research`, `teach`, `writing-for-agents` |
+| Agree on what to build | `/skill:spec Work out how offline drafts should behave with me.` |
+| Build what you agreed on | `/skill:implement Build the draft recovery we just agreed on.` |
+| Review without changing anything | `/skill:audit Review draft recovery for data loss.` |
+| Get an answer backed by sources | `/skill:research What does this browser guarantee about local storage?` |
+| Learn to reason about it yourself | `/skill:teach Walk me through how this codebase saves a draft.` |
 
-`spec` publishes a GitHub issue by default. `implement` takes the issue or another spec and follows the repository's shipping policy. Its independent reviewer must already be available in the host; z-stack does not install one. `implement` never merges.
+Use any mode on its own. `spec` publishes a GitHub issue by default; ask for a local file instead if you prefer. `implement` verifies the result and requires an independent reviewer before publishing. It never merges.
 
-Domain guides live in `domains/<domain>/<step>.md`. `spec` and `implement` read the guide for the spec's `Domain:` line, inferred from the repo when absent.
+## Set up from an existing Pi session
 
-Specs on a board include a status reminder. For direct work on other issues, link to [GitHub Project status](skills/spec/PROJECTS.md) from the project's own instructions. Set one Project in those instructions if the issue and repository do not identify it unambiguously.
+Paste this once. It works for a fresh setup too.
 
-[Working agreement](PROMPT.md): `install.sh` links it as the host's global instructions file and never overwrites an existing one.
-
-## Migrating from pi-setup
-
-Install z-stack, then remove the old Pi package source (use `pi list` for its exact spelling). Keep any personal skills and standalone tools outside the package cache before removing it. If search used the old environment extension, put its credentials in the search tool's own config or your shell environment. Don't restore a global instruction file just to load z-stack.
-
-## Verify
-
-```sh
-bash tests/check.sh
+```text
+Set up Z-stack as my editable local Pi package. Reuse my existing Z-stack
+checkout if suitable, otherwise clone https://github.com/densudk/z-stack
+into a free directory under ~/dev. Read docs/migrate.md there and follow it.
+Preserve originals and standalone capabilities. Reuse existing modes
+before inventing new ones. Back up before changing anything, ask before
+conflicts or disabling anything, verify the result and give me a rollback.
+Don't publish my setup. Finish with just the commands I need to get started.
 ```
 
-See [third-party credits](THIRD-PARTY.md).
+[What the migration does](docs/migrate.md) · [Pi tool selection](docs/tool-modes.md) · [Credits](THIRD-PARTY.md)
+
+## Modes, capabilities and domains
+
+A **mode** defines how we work together. A **capability** is a task or technique you can use on its own or within a mode. For example, `implement` can use `tdd` without changing the goal. Other capabilities produce a specific result: `/skill:pr` drafts a PR body, `/skill:babysit-pr` watches CI. Call them directly or let a mode reuse them. A **domain** specializes either kind of skill for a subject. For example, [pr](skills/pr/SKILL.md) uses [web evidence](domains/web/pr.md) for visible changes. You don't need a `web-pr` command.
+
+The [z-stack skill](skills/z-stack/SKILL.md) is discoverable. Ask Pi “Where does this skill fit in Z-stack?” or “Review upstream Z-stack updates against my setup.” Use `/skill:z-stack` to invoke it explicitly.
+
+## Make it yours
+
+Teaching means asking you to reason, then adapting to your answer. Teaching a codebase means tracing a real call and asking you to predict what happens next.
+
+- Change how Pi teaches everything: edit [skills/teach/SKILL.md](skills/teach/SKILL.md).
+- Change how it teaches code: edit [domains/codebase/teach.md](domains/codebase/teach.md).
+- Change how it builds for the web: edit [domains/web/implement.md](domains/web/implement.md).
+
+You can ask Pi to make the edit: “When teaching me a codebase, have me predict what survives a restart. Show me the change.” Review it, then `/reload` and try it. No new command or reinstall needed.
+
+Pi is the only supported runtime. Keep one working checkout per device. For private sync, use a private `origin` with the general Z-stack repository as `upstream`, not two installed packages. Clone your private repo on each device, run `pi install /absolute/path/to/checkout`, and pull your changes there. [Update and sync instructions](docs/migrate.md).

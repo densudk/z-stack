@@ -1,0 +1,1 @@
+For a visible change, show the affected state before and after when the difference is easier to see than describe. For responsive behavior, name the viewport checked. Use only evidence actually captured; if unavailable, give a short reproduction path and say what wasn't verified. Skip visuals for nonvisual changes.
