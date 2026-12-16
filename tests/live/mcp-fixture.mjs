@@ -1,4 +1,10 @@
+import { existsSync, writeFileSync } from "node:fs";
 import { createInterface } from "node:readline";
+
+if (process.argv[2] === "fail-once" && !existsSync("first-attempt")) {
+	writeFileSync("first-attempt", "");
+	process.exit(1);
+}
 
 const tools = ["echo", "echo_direct"].map((name) => ({
 	name,

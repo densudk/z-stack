@@ -47,15 +47,18 @@ export default function (pi: ExtensionAPI) {
 		selectTools();
 	});
 
-	// Pi's MCP section recommends tool_search for deferred servers. Codemode
-	// already lists their namespaces and handles servers still connecting.
-	pi.on("before_agent_start", ({ systemPromptOptions }) => {
-		selectTools();
-		const { sections } = systemPromptOptions;
-		delete sections.mcp_servers;
-		if (pi.getActiveTools().includes("codemode")) {
-			const hint = "Discover other tools, including MCP tools, with `await api(...)` in codemode. Call them with `tools.<name>(args)`.";
-			sections.codemode = [sections.codemode, hint].filter(Boolean).join("\n");
-		}
-	});
+	pi.on("before_agent_start", selectTools);
+
+	// Built-in MCP can write this section after our before_agent_start hook.
+	// Keep unavailable servers visible without directing agents to tool_search.
+	pi.on("context_with_system", ({ messages }) => ({
+		messages: messages.map((message) => {
+			if (message.role !== "system" || !message.sections.mcp_servers) return message;
+			const servers = message.sections.mcp_servers.split("\n")
+				.filter((line) => line.startsWith("- "))
+				.map((line) => line.replace(/ \((tool_search|codemode)\)/, ""));
+			const hint = 'Check these servers with `await api("server")` in codemode. If unavailable, check connection or sign-in status in /mcp.';
+			return { ...message, sections: { ...message.sections, mcp_servers: [hint, ...servers].join("\n") } };
+		}),
+	}));
 }
