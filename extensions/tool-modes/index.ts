@@ -6,19 +6,14 @@ import {
 import { readFile, stat } from "node:fs/promises";
 import { Type } from "typebox";
 
-const defaultTools = ["bash", "read_image", "tool_search"];
+const declaredTools = new Set(["bash", "read_image", "codemode"]);
 
 export default function (pi: ExtensionAPI) {
-	function visibleTools() {
-		return new Set(pi.getAllTools().filter(({ name, exposure }) =>
-			defaultTools.includes(name) || exposure === "deferred" || exposure === "codemode",
-		).map(({ name }) => name));
-	}
-
 	function selectTools() {
-		const visible = visibleTools();
-		const active = pi.getActiveTools();
-		pi.setActiveTools([...defaultTools, ...active].filter((name) => visible.has(name)));
+		// Direct tools must stay active for scripts to call them.
+		const active = new Set([...declaredTools, ...pi.getActiveTools()]);
+		active.delete("tool_search");
+		pi.setActiveTools([...active]);
 	}
 
 	pi.on("session_start", (_event, ctx) => {
@@ -38,6 +33,9 @@ export default function (pi: ExtensionAPI) {
 		});
 		pi.registerTool({
 			...read,
+			prepareLoadout: ({ declared }) => ({
+				hiddenDeclarations: declared.map(({ name }) => name).filter((name) => !declaredTools.has(name)),
+			}),
 			name: "read_image",
 			label: "read_image",
 			description: "Read a local image (JPEG, PNG, GIF, WebP, or BMP) as an attachment. Use bash for text files.",
@@ -49,35 +47,15 @@ export default function (pi: ExtensionAPI) {
 		selectTools();
 	});
 
-	pi.on("before_agent_start", selectTools);
-
-	// Native MCP may activate Codemode after our startup hook, and tools can
-	// register mid-turn. Project the declarations and matching prompt hints at
-	// request time, without removing tools that tool_search has just loaded.
-	pi.on("context_with_system", ({ messages }) => {
-		const visible = visibleTools();
-		const hiddenRules = new Set(pi.getAllTools().filter(({ name }) => !visible.has(name))
-			.flatMap(({ promptGuidelines }) => promptGuidelines ?? []).map((rule) => `- ${rule}`));
-		return { messages: messages.map((message) => {
-			if (message.role !== "system") return message;
-			const sections = { ...message.sections };
-			delete sections.codemode;
-			if (sections.tools) {
-				sections.tools = sections.tools.split("\n").filter((line) => {
-					const name = /^- (\w+):/.exec(line)?.[1];
-					return !name || visible.has(name);
-				}).join("\n");
-			}
-			if (sections.rules) {
-				sections.rules = sections.rules.split("\n").filter((line) => !hiddenRules.has(line)).join("\n");
-			}
-			if (sections.mcp_servers && visible.has("tool_search")) {
-				sections.mcp_servers = sections.mcp_servers
-					.replace("Call the tools of `codemode` servers from codemode scripts.", "Load the tools of these servers with `tool_search`.")
-					.replace(/^(\s*- mcp__\S+) \(codemode\)/gm, "$1 (tool_search)")
-					.replace("find their tools with api()", "find their tools with tool_search");
-			}
-			return { ...message, sections, toolsAdded: message.toolsAdded?.filter(({ name }) => visible.has(name)) };
-		}) };
+	// Pi's MCP section recommends tool_search for deferred servers. Codemode
+	// already lists their namespaces and handles servers still connecting.
+	pi.on("before_agent_start", ({ systemPromptOptions }) => {
+		selectTools();
+		const { sections } = systemPromptOptions;
+		delete sections.mcp_servers;
+		if (pi.getActiveTools().includes("codemode")) {
+			const hint = "Discover other tools, including MCP tools, with `await api(...)` in codemode. Call them with `tools.<name>(args)`.";
+			sections.codemode = [sections.codemode, hint].filter(Boolean).join("\n");
+		}
 	});
 }

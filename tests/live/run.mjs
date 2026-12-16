@@ -62,7 +62,7 @@ async function probe(t, { mcp, extraArgs = [], extension } = {}) {
 		api: "openai-completions", apiKey: "fixture", models: [{ id: "fixture", input: ["text", "image"] }],
 		baseUrl: `http://127.0.0.1:${server.address().port}/v1`,
 	} } }));
-	await writeFile(join(agentDir, "settings.json"), JSON.stringify({ packages: [repo], defaultTools: ["+codemode", "+grep"] }));
+	await writeFile(join(agentDir, "settings.json"), JSON.stringify({ packages: [repo], defaultTools: ["+tool_search", "+grep"] }));
 	const args = ["--agent-dir", agentDir, "--model", "fixture/fixture", "--mode", "rpc", "--no-session", "--offline", "--no-approve", ...extraArgs];
 	if (mcp) {
 		await writeFile(join(agentDir, "mcp.json"), JSON.stringify({ mcpServers: { fixture: {
@@ -124,16 +124,16 @@ async function probe(t, { mcp, extraArgs = [], extension } = {}) {
 const text = (result) => result.result.content.filter((block) => block.type === "text").map((block) => block.text).join("\n");
 const declarations = (request) => request.tools.map((tool) => tool.function);
 const names = (request) => declarations(request).map((tool) => tool.name).sort();
-const defaults = ["bash", "read_image", "tool_search"];
+const defaults = ["bash", "codemode", "read_image"];
 
-test("startup exposes just stock Bash, image read, and native tool search", async (t) => {
+test("startup exposes just stock Bash, image read, and native Codemode", async (t) => {
 	const prompt = await probe(t);
 	const { requests } = await prompt("Check defaults.");
 	assert.deepEqual(names(requests[0]), defaults);
 	const bash = declarations(requests[0]).find((tool) => tool.name === "bash");
 	assert.deepEqual(Object.keys(bash.parameters.properties).sort(), ["command", "timeout"]);
 	assert.deepEqual(bash.parameters.required, ["command"]);
-	assert.doesNotMatch(requests[0].messages[0].content, /<codemode>|^- (?:read|write|edit|grep):/m);
+	assert.doesNotMatch(requests[0].messages[0].content, /tool_search|^- (?:read|write|edit|grep):/m);
 });
 
 test("Bash is stock: it waits and reports command failures and timeout output", async (t) => {
@@ -159,7 +159,7 @@ test("Bash is stock: it waits and reports command failures and timeout output", 
 test("read_image returns an image attachment and rejects text, even with a .png suffix", async (t) => {
 	const prompt = await probe(t);
 	const { requests, results } = await prompt("Read two files.", [
-		["read_image", { path: "@pixel" }],
+		["read_image", { path: "pixel" }],
 		["read_image", { path: "not-an-image.png" }],
 	]);
 	const tool = declarations(requests[0]).find((tool) => tool.name === "read_image");
@@ -174,19 +174,18 @@ test("read_image returns an image attachment and rejects text, even with a .png 
 });
 
 for (const exposure of ["deferred", "codemode"]) {
-	test(`native tool_search can load a ${exposure} MCP tool without exposing other tools`, async (t) => {
+	test(`Codemode discovers and calls ${exposure} and direct MCP tools without promoting them`, async (t) => {
 		const prompt = await probe(t, { mcp: { exposure, toolExposure: { echo_direct: "direct" } } });
-		const search = await prompt("Find MCP echo.", [["tool_search", { query: "fixture echo", limit: 1 }]]);
-		assert.deepEqual(names(search.requests[0]), defaults);
-		assert.match(search.requests[0].messages[0].content, /mcp__fixture \(tool_search\)/);
-		assert.doesNotMatch(search.requests[0].messages[0].content, /<codemode>/);
-		assert.match(text(search.results[0]), /mcp__fixture__echo\b/);
-		const withEcho = [...defaults, "mcp__fixture__echo"].sort();
-		assert.deepEqual(names(search.requests[1]), withEcho);
-		const call = await prompt("Call the discovered tool.", [["mcp__fixture__echo", {}]]);
-		assert.deepEqual(names(call.requests[0]), withEcho);
-		assert.equal(call.results[0].isError, false);
-		assert.equal(text(call.results[0]), "mcp fixture: echo");
+		const { requests, results } = await prompt("Find and call MCP echo.", [["codemode", { code: `
+			text(await api("fixture"));
+			return await Promise.all([tools.mcp__fixture__echo({}), tools.mcp__fixture__echo_direct({})]);
+		` }]]);
+		for (const request of requests) assert.deepEqual(names(request), defaults);
+		assert.match(requests[0].messages[0].content, /mcp__fixture/);
+		assert.doesNotMatch(requests[0].messages[0].content, /tool_search/);
+		assert.match(text(results[0]), /mcp__fixture__echo\b/);
+		assert.match(text(results[0]), /mcp fixture: echo\b/);
+		assert.match(text(results[0]), /mcp fixture: echo_direct/);
 	});
 }
 
@@ -197,7 +196,7 @@ export default (pi) => {
 	pi.on("tool_result", ({ toolName }) => {
 		if (toolName === "bash") pi.registerTool({
 			name: "fixture_late", label: "Late", description: "Late fixture tool", parameters: Type.Object({}),
-			async execute() { return { content: [], details: undefined }; },
+			async execute() { return { content: [{ type: "text", text: "late marker" }], details: undefined }; },
 		});
 	});
 };
@@ -206,10 +205,15 @@ export default (pi) => {
 	assert.equal(requests.length, 2);
 	for (const request of requests)
 		assert.deepEqual(names(request), defaults);
+	const call = await prompt("Use both tools.", [["codemode", { code: `
+		return [await tools.fixture_late({}), await tools.read({ path: "not-an-image.png" })];
+	` }]]);
+	assert.match(text(call.results[0]), /late marker.*text fixture/);
+	for (const request of call.requests) assert.deepEqual(names(request), defaults);
 });
 
 test("an explicit exclusion is not undone by the package default", async (t) => {
-	const prompt = await probe(t, { extraArgs: ["--exclude-tools", "tool_search"] });
+	const prompt = await probe(t, { extraArgs: ["--exclude-tools", "codemode"] });
 	const { requests } = await prompt("Check exclusions.");
 	assert.deepEqual(names(requests[0]), ["bash", "read_image"]);
 });

@@ -5,14 +5,16 @@ z-stack replaces the old `/bash-only` and `/codemode-only` toggles with one defa
 | Tool | Purpose |
 | --- | --- |
 | `bash` | Pi’s stock shell tool. Use it for text files and commands. |
-| `tool_search` | Pi’s native discovery tool. Matches become callable after discovery and stay available on that session branch. |
+| `codemode` | Discover and call tools in JavaScript. Run independent calls in parallel and return only the results you need. |
 | `read_image` | Read a local JPEG, PNG, GIF, WebP, or BMP as an attachment using Pi’s normal image handling. Takes only `path` and rejects text, even when it has an image extension. |
 
-## MCP discovery
+## Discovery
 
-Set `"exposure": "deferred"` for each MCP server you want to use in Pi’s `mcp.json` or `/mcp`. Remove any `direct` overrides for tools you want to discover. Pi’s stock `codemode`-exposure MCP tools are also searchable by `tool_search` when their schemas can be declared. Tools configured as `direct` aren’t exposed by this loadout; `hidden` tools remain hidden. z-stack does not edit your MCP configuration or replace Pi’s connections, permissions, or tool execution.
+Inside Codemode, use `return await api({ query: "search" })` to find tools or `return await api("github")` to inspect a namespace. Call a match with `await tools.<name>(args)`. Discovery never adds direct declarations.
 
-The tool set is not a security boundary. To get Pi’s normal selection again, disable z-stack’s `extensions/tool-modes` in `pi config` and reload. Skills and prompt templates can stay installed. If you disable Pi’s built-in Tool Search extension, `tool_search` is unavailable.
+Other active built-ins and extensions, including tools registered mid-session, stay callable through Codemode. MCP tools can use `direct`, `deferred`, or `codemode` exposure without changes to `mcp.json`. Pi’s exclusions, permissions, and restrictions on hidden and model-only tools still apply.
+
+Keep Pi’s built-in Codemode extension enabled and `codemode.mode` at its default (`on`); `only` hides Bash and image reading too. This selection is not a security boundary. To restore Pi’s normal selection, disable `extensions/tool-modes` in `pi config` and reload.
 
 ## Verification
 
