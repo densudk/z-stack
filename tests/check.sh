@@ -31,8 +31,6 @@ for path in Path('skills').glob('*/SKILL.md'):
         automatic.remove(path.parent.name)
         assert 'disable-model-invocation: true' not in frontmatter, path
 assert not guided and not automatic, (guided, automatic)
-assert Path('domains/web/pr.md').is_file()
-assert Path('domains/codebase/teach.md').is_file()
 for path in [Path('docs/migrate.md'), Path('README.md'), Path('THIRD-PARTY.md'), Path('AGENTS.md'), *Path('skills').rglob('*.md'), *Path('domains').rglob('*.md')]:
     body = path.read_text()
     assert not re.search(r'GLOSSARY(?:-MAP)?\.md', body), path

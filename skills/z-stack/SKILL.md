@@ -12,6 +12,8 @@ Resolve this file's symlinks. The package root is two levels above its directory
 - Both can specialize. Put only the differences in `domains/<domain>/<skill>.md`. Make the skill list applicable guides relative to its directory and read them before acting. Follow explicit domains first, otherwise infer from the task. No matching guide means use the base skill alone. Keep shared expertise in one referenced source, not copies per mode.
 - General working agreement → `PROMPT.md`; project facts → that project's `AGENTS.md`; shortcuts → `prompts/`; executable capabilities → `extensions/` and the Pi manifest. Preserve independent packages and their filters unless migration is requested.
 
+Domain guides are user-created. Never include personal guides in upstream changes.
+
 ## Change
 
 1. Before editing instructions read [writing-for-agents](../writing-for-agents/SKILL.md). Identify the observed problem and one example that would prove the fix.

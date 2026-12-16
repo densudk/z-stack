@@ -4,7 +4,7 @@ description: "Help the user understand a subject through guided practice and rec
 disable-model-invocation: true
 ---
 
-List `../../domains/` and follow applicable `../../domains/<domain>/teach.md` guides. With no topic in a software project, start with `codebase`.
+List `../../domains/` and follow applicable `../../domains/<domain>/teach.md` guides.
 
 Use a concrete example to gauge what the user already understands. Ask one question that requires a prediction or explanation, then stop. Don't give away the answer. Keep turns short.
 
