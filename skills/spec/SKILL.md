@@ -4,7 +4,7 @@ description: "Turn agreed scope into one GitHub issue or local spec."
 disable-model-invocation: true
 ---
 
-First establish shared understanding: restate the intended behavior and resolve consequential ambiguities with the user before publishing. Write the problem, observable success criteria, how to verify them, and what's out of scope. If an unresolved choice blocks the spec, name it and stop. Don't implement or put shipping modes in the spec. Record every applicable domain in the issue, e.g. `Domain: web, durable`.
+First establish shared understanding: restate the intended behavior and resolve consequential ambiguities with the user before publishing. Write the problem, observable success criteria, how to verify them, and what's out of scope. If an unresolved choice blocks the spec, name it and stop. Don't implement or put shipping modes in the spec. List matching user-created domains on a `Domain:` line in the issue, if any.
 
 Domain guides: take the domains from the spec's `Domain:` line; without one, list `../../domains/` and pick those that fit.
 For each, read `../../domains/<domain>/spec.md` if it exists and follow it. Otherwise continue without one.

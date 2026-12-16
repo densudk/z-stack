@@ -30,18 +30,14 @@ Don't publish my setup. Finish with just the commands I need to get started.
 
 ## Modes, capabilities and domains
 
-A **mode** defines how we work together. A **capability** is a task or technique you can use on its own or within a mode. For example, `implement` can use `tdd` without changing the goal. Other capabilities produce a specific result: `/skill:pr` drafts a PR body, `/skill:babysit-pr` watches CI. Call them directly or let a mode reuse them. A **domain** specializes either kind of skill for a subject. For example, [pr](skills/pr/SKILL.md) uses [web evidence](domains/web/pr.md) for visible changes. You don't need a `web-pr` command.
+A **mode** defines how we work together. A **capability** is a task or technique you can use on its own or within a mode. For example, `implement` can use `tdd` without changing the goal. Other capabilities produce a specific result: `/skill:pr` drafts a PR body, `/skill:babysit-pr` watches CI. Call them directly or let a mode reuse them. A **domain** specializes either kind of skill for a subject. Domains are [created by users](domains/README.md), not bundled with Z-stack.
 
 The [z-stack skill](skills/z-stack/SKILL.md) is discoverable. Ask Pi “Where does this skill fit in Z-stack?” or “Review upstream Z-stack updates against my setup.” Use `/skill:z-stack` to invoke it explicitly.
 
 ## Make it yours
 
-Teaching means asking you to reason, then adapting to your answer. Teaching a codebase means tracing a real call and asking you to predict what happens next.
+Edit the base skill to change its behavior everywhere. To specialize it, create `domains/<domain>/<skill>.md` in your personal checkout. Without a matching guide, Pi uses the base skill alone.
 
-- Change how Pi teaches everything: edit [skills/teach/SKILL.md](skills/teach/SKILL.md).
-- Change how it teaches code: edit [domains/codebase/teach.md](domains/codebase/teach.md).
-- Change how it builds for the web: edit [domains/web/implement.md](domains/web/implement.md).
-
-You can ask Pi to make the edit: “When teaching me a codebase, have me predict what survives a restart. Show me the change.” Review it, then `/reload` and try it. No new command or reinstall needed.
+Ask Pi: “Create a domain guide for how I want to be taught this subject. Show me the change.” Review it, then `/reload` and try it.
 
 Pi is the only supported runtime. Keep one working checkout per device. For private sync, use a private `origin` with the general Z-stack repository as `upstream`, not two installed packages. Clone your private repo on each device, run `pi install /absolute/path/to/checkout`, and pull your changes there. [Update and sync instructions](docs/migrate.md).
