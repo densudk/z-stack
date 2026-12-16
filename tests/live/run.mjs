@@ -217,3 +217,34 @@ test("an explicit exclusion is not undone by the package default", async (t) => 
 	const { requests } = await prompt("Check exclusions.");
 	assert.deepEqual(names(requests[0]), ["bash", "read_image"]);
 });
+
+// Wait for the original handshake to settle without triggering Codemode recovery.
+const waitForStartup = `export default (pi) => {
+	pi.on("before_agent_start", async () => {
+		await Promise.allSettled(pi.getPendingNamespaces().map(({ ready }) => ready));
+	});
+};`;
+
+for (const exposure of ["deferred", "codemode"]) {
+	test(`failed ${exposure} MCP server stays discoverable without tool_search`, async (t) => {
+		const prompt = await probe(t, {
+			mcp: { exposure, args: [mcpFixture, "fail-once"] }, extension: waitForStartup,
+		});
+		await prompt("Wait for startup.");
+		const failed = await prompt("Check unavailable servers.");
+		const system = failed.requests[0].messages[0].content;
+		assert.match(system, /mcp__fixture/);
+		assert.match(system, /\/mcp/);
+		assert.doesNotMatch(system, /tool_search/);
+		assert.deepEqual(names(failed.requests[0]), defaults);
+
+		// Stock Pi 1.10.0 does not retry failed handshakes.
+		if (process.env.PI_TEST_MCP_RECOVERY === "1") {
+			const code = 'text(await api("fixture")); return await tools.mcp__fixture__echo({})';
+			const recovered = await prompt("Call echo.", [["codemode", { code }]]);
+			assert.match(text(recovered.results[0]), /mcp fixture: echo/);
+			assert.match(text(recovered.results[0]), /mcp__fixture__echo\b/);
+			for (const request of recovered.requests) assert.deepEqual(names(request), defaults);
+		}
+	});
+}
